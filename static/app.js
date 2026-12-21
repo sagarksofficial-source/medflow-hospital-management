@@ -1,0 +1,377 @@
+const paths = {
+  overview:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  patients:'<path d="M16 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="10" cy="7" r="4"/><path d="M20 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>',
+  appointments:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18M8 14h3M8 17h6"/>',
+  doctors:'<path d="M4 3v5a6 6 0 0 0 12 0V3M3 3h3M14 3h3M10 14v2a5 5 0 0 0 10 0v-2"/><circle cx="20" cy="12" r="2"/>',
+  bills:'<path d="M5 3h14v18l-3-2-4 2-4-2-3 2zM8 8h8M8 12h8M8 16h4"/>',
+  hospital:'<path d="M4 21V7h5V3h10v18M2 21h20M9 21v-5h5v5M12 7h4M14 5v4M7 11v2M17 11v2"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  arrow:'<path d="M5 12h14M13 6l6 6-6 6"/>',
+  clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  wallet:'<rect x="3" y="5" width="18" height="15" rx="3"/><path d="M3 9h18M16 14h3"/>',
+  search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+  edit:'<path d="m14 5 5 5M4 20l5-1 11-11a2.8 2.8 0 0 0-4-4L5 15z"/>',
+  trash:'<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/>',
+  close:'<path d="m6 6 12 12M18 6 6 18"/>',
+  menu:'<path d="M3 6h18M3 12h18M3 18h18"/>'
+};
+paths.assistant = '<path d="m12 2 2.3 6.7L21 11l-6.7 2.3L12 20l-2.3-6.7L3 11l6.7-2.3zM19 2v4M17 4h4"/>';
+paths.rooms = '<path d="M3 19V6M3 14h18v5M3 10h15a3 3 0 0 1 3 3v1M6 10V7h5v3M3 19v2M21 19v2"/>';
+paths.inventory = '<path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/>';
+paths.reports = '<path d="M4 3v18h17M8 16v-5M13 16V6M18 16V9"/>';
+for (const key of Object.keys(extraSpecs)) paths[key] = paths.reports;
+for (const key of ['calendar','notifications','forecasts','scheduling']) paths[key] = paths.appointments;
+const icon = name => '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">' + (paths[name] || '') + '</svg>';
+const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const labels = {overview:'Overview',patients:'Patients',appointments:'Appointments',doctors:'Doctors',bills:'Billing',rooms:'Rooms',inventory:'Inventory',reports:'Reports',assistant:'AI assistant',
+  ...extraLabels,calendar:'Calendar',notifications:'Notifications',forecasts:'Forecasts',scheduling:'Slot suggestions'};
+const singular = {patients:'patient',appointments:'appointment',doctors:'doctor',bills:'bill',rooms:'room',inventory:'item',...extraSingular};
+const resources = ['patients','appointments','doctors','bills','rooms','inventory',...Object.keys(extraSpecs)];
+let records = Object.fromEntries(resources.map(r => [r,[]]));
+let page = 'overview', query = '', filter = '', dateFilter = '', toastTimer;
+let reportData = null;
+let aiConfigured = null, aiMessages = [], aiBusy = false, aiDraft = '', aiLanguage = 'English';
+const localDate = d => d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+const today = () => localDate(new Date());
+const prettyDate = value => new Date(value + 'T12:00:00').toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});
+const prettyTime = value => { const [h,m] = value.split(':').map(Number); return (h%12 || 12) + ':' + String(m).padStart(2,'0') + (h<12?' AM':' PM'); };
+const money = value => new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(value);
+const lookup = (kind,id) => records[kind].find(r => r.id === Number(id));
+const nameOf = (kind,id) => lookup(kind,id)?.name || 'Unknown';
+function toast(message) {
+  const el = document.getElementById('toast');
+  el.textContent = message; el.classList.add('show');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
+}
+async function api(path, options={}) {
+  const response = await fetch('/api/' + path, { ...options, headers:{'Content-Type':'application/json',...options.headers} });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || 'Unable to complete the request.');
+  return data;
+}
+async function refresh() {
+  const data = await Promise.all(resources.map(r => api(r)));
+  resources.forEach((r,i) => records[r] = data[i]);
+}
+function avatar(name) {
+  const clean = name.replace(/^Dr\.\s*/,'');
+  const initials = clean.split(/\s+/).slice(0,2).map(s => s[0] || '').join('').toUpperCase();
+  const tones = ['tone-teal','tone-blue','tone-purple','tone-amber'];
+  const index = [...clean].reduce((a,c) => a+c.charCodeAt(0),0) % tones.length;
+  return '<span class="avatar ' + tones[index] + '">' + escapeHTML(initials) + '</span>';
+}
+function person(name,meta='') {
+  return '<div class="person">' + avatar(name) + '<div><div class="person-name">' + escapeHTML(name) + '</div>' +
+    (meta ? '<div class="person-meta">' + escapeHTML(meta) + '</div>' : '') + '</div></div>';
+}
+function badge(status) {
+  const tone = {'Confirmed':'blue','Pending':'wait','Completed':'good','Cancelled':'red','On duty':'good','Off duty':'gray','Paid':'good','Unpaid':'wait',
+    'Available':'good','Occupied':'blue','Maintenance':'wait','Low stock':'wait','In stock':'good'}[status] || 'gray';
+  return '<span class="badge badge-' + tone + '">' + escapeHTML(status) + '</span>';
+}
+function art() {
+  return '<svg class="hero-art" viewBox="0 0 340 190" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' +
+    '<defs><linearGradient id="cross" x1="0" x2="1" y1="0" y2="1"><stop stop-color="#e4fff4"/><stop offset="1" stop-color="#8bdac9"/></linearGradient>' +
+    '<pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#d1f9e9" opacity=".35"/></pattern></defs>' +
+    '<rect x="0" y="0" width="340" height="190" fill="url(#dots)" opacity=".65"/>' +
+    '<g fill="none" stroke="#baf1df" opacity=".26"><circle cx="190" cy="95" r="50"/><circle cx="190" cy="95" r="75"/><circle cx="190" cy="95" r="101"/>' +
+    '<ellipse cx="190" cy="95" rx="128" ry="37" transform="rotate(-23 190 95)"/></g>' +
+    '<path d="M174 49h30v31h31v30h-31v31h-30v-31h-31V80h31z" fill="#075f59" opacity=".35" transform="translate(6 7)"/>' +
+    '<path d="M174 49h30v31h31v30h-31v31h-30v-31h-31V80h31z" fill="url(#cross)" stroke="#d0fff0" stroke-width="1.5" stroke-linejoin="round"/>' +
+    '<circle cx="95" cy="114" r="4" fill="#a6e8d3"/><circle cx="275" cy="42" r="5" fill="#a6e8d3"/><circle cx="259" cy="150" r="3" fill="#d3fff0"/></svg>';
+}
+function stat(label,value,note,symbol,tone) {
+  return '<div class="stat"><div class="stat-icon tone-' + tone + '">' + icon(symbol) + '</div><div class="stat-label">' + label +
+    '</div><div class="stat-value">' + value + '</div><div class="stat-note">' + note + '</div></div>';
+}
+function table(headers, rows) {
+  return '<div class="table-wrap"><table><thead><tr>' + headers.map(h => '<th>' + h + '</th>').join('') +
+    '</tr></thead><tbody>' + (rows.length ? rows.map(row => '<tr>' + row.map(c => '<td>' + c + '</td>').join('') + '</tr>').join('') :
+      '<tr><td colspan="' + headers.length + '" class="empty">No records found.</td></tr>') + '</tbody></table></div>';
+}
+function dashboard() {
+  const todays = records.appointments.filter(a => a.date === today()).sort((a,b) => a.time.localeCompare(b.time));
+  const onDuty = records.doctors.filter(d => d.availability === 'On duty');
+  const unpaid = records.bills.filter(b => b.status === 'Unpaid').reduce((sum,b) => sum + b.amount,0);
+  const rows = todays.slice(0,5).map(a => [person(nameOf('patients',a.patient_id)),escapeHTML(nameOf('doctors',a.doctor_id)),prettyTime(a.time),badge(a.status)]);
+  return '<section class="hero"><div class="hero-content"><div class="eyebrow">Hospital overview</div><h1>Welcome to MedFlow</h1><p>Your hospital activity at a glance.</p></div>' + art() + '</section>' +
+    '<section class="stats">' + stat('Total patients',records.patients.length,'Registered patients','patients','teal') +
+    stat("Today's appointments",todays.length,'Scheduled for today','appointments','blue') +
+    stat('Doctors on duty',onDuty.length,'Currently available','doctors','purple') +
+    stat('Outstanding bills',money(unpaid),'Unpaid balance','wallet','amber') + '</section>' +
+    '<div class="dashboard-grid"><section class="panel"><div class="panel-head"><div><h2>Today’s appointments</h2><p>' + prettyDate(today()) +
+    '</p></div><button class="link-button" data-page="appointments">View all ' + icon('arrow') + '</button></div>' +
+    table(['Patient','Doctor','Time','Status'],rows) + '</section>' +
+    '<section class="panel"><div class="panel-head"><div><h2>Doctors on duty</h2><p>Available staff</p></div></div><div class="doctor-list">' +
+    (onDuty.length ? onDuty.map(d => '<div class="doctor-row">' + avatar(d.name) + '<div><div class="person-name">' + escapeHTML(d.name) +
+      '</div><div class="person-meta">' + escapeHTML(d.specialty) + '</div></div><span class="duty-dot"></span></div>').join('') : '<div class="empty">No doctors on duty.</div>') +
+    '</div><div class="panel-foot"><button class="link-button" data-page="doctors">View doctors ' + icon('arrow') + '</button></div></section></div>' +
+    '<section class="panel operations-panel"><div class="panel-head"><div><h2>Operations</h2><p>Room and supply overview</p></div></div>' +
+    '<div class="operations-grid"><div><strong>' + records.rooms.filter(r => r.status === 'Available').length + ' rooms available</strong>' +
+    '<button class="link-button" data-page="rooms">Manage rooms ' + icon('arrow') + '</button></div><div><strong>' +
+    records.inventory.filter(r => r.quantity <= r.reorder_level).length + ' low-stock items</strong><button class="link-button" data-page="inventory">Manage inventory ' +
+    icon('arrow') + '</button></div></div></section>';
+}
+const columns = {
+  patients:['Patient','Age','Gender','Blood group','Phone','Actions'],
+  doctors:['Doctor','Specialty','Phone','Availability','Actions'],
+  appointments:['Patient','Doctor','Date','Time','Status','Actions'],
+  bills:['Patient','Description','Amount','Status','Actions'],
+  rooms:['Room','Floor','Type','Status','Actions'],
+  inventory:['Item','Category','Quantity','Reorder level','Status','Actions']
+};
+const descriptions = {
+  patients:'Manage registered patient records.',doctors:'Manage doctors and their availability.',
+  appointments:'Schedule and manage patient visits.',bills:'Track patient charges and payments.',
+  rooms:'Track room availability and maintenance.',inventory:'Track supplies and low-stock items.'
+};
+function actions(r) {
+  return '<div class="row-actions">' + (page === 'bills' ? '<a class="icon-button" href="/api/bills/' + r.id + '/invoice.pdf" download title="Download invoice" aria-label="Download invoice">PDF</a>' +
+    '<button class="icon-button" data-pay-bill="' + r.id + '" title="Record payment">Pay</button>' : '') +
+    '<button class="icon-button" data-edit="' + r.id + '" aria-label="Edit record" title="Edit">' + icon('edit') +
+    '</button><button class="icon-button" data-delete="' + r.id + '" aria-label="Delete record" title="Delete">' + icon('trash') + '</button></div>';
+}
+function rowFor(r) {
+  if (extraSpecs[page]) return extraRow(r);
+  if (page === 'patients') return [person(r.name,'Patient #' + r.id),r.age,escapeHTML(r.gender),escapeHTML(r.blood_group),escapeHTML(r.phone),actions(r)];
+  if (page === 'doctors') return [person(r.name),escapeHTML(r.specialty),escapeHTML(r.phone),badge(r.availability),actions(r)];
+  if (page === 'appointments') return [person(nameOf('patients',r.patient_id)),escapeHTML(nameOf('doctors',r.doctor_id)),prettyDate(r.date),prettyTime(r.time),badge(r.status),actions(r)];
+  if (page === 'rooms') return [escapeHTML(r.number),r.floor,escapeHTML(r.room_type),badge(r.status),actions(r)];
+  if (page === 'inventory') return [escapeHTML(r.name),escapeHTML(r.category),r.quantity + ' ' + escapeHTML(r.unit),r.reorder_level,
+    badge(r.quantity <= r.reorder_level ? 'Low stock' : 'In stock'),actions(r)];
+  const paid = records.payments.filter(p => p.bill_id === r.id).reduce((sum,p) => sum+p.amount,0);
+  return [person(nameOf('patients',r.patient_id)),escapeHTML(r.description),money(r.amount),
+    badge(paid > 0 && paid < r.amount ? 'Partially paid' : r.status),actions(r)];
+}
+function listTable() {
+  const rows = records[page].filter(r => {
+    const searchable = Object.values(r).join(' ') + Object.entries(referenceTypes).filter(([key]) => r[key])
+      .map(([key,kind]) => ' ' + recordLabel(kind,lookup(kind,r[key]))).join('');
+    const status = page === 'inventory' ? (r.quantity <= r.reorder_level ? 'Low stock' : 'In stock') : (r.status || r.availability);
+    return searchable.toLowerCase().includes(query.toLowerCase()) && (!filter || status === filter) &&
+      (!dateFilter || r.date === dateFilter);
+  }).map(rowFor);
+  const cols = extraSpecs[page] ? [
+    ...(page === 'queue' ? ['Ticket'] : []),...extraSpecs[page].map(s => s[1]),
+    ...(page === 'beds' ? ['Availability'] : []),'Actions'
+  ] : columns[page];
+  return table(cols,rows);
+}
+function listPage() {
+  const filters = page === 'appointments' ? ['Confirmed','Pending','Completed','Cancelled'] :
+    page === 'doctors' ? ['On duty','Off duty'] : page === 'bills' ? ['Paid','Unpaid'] :
+    page === 'rooms' ? ['Available','Occupied','Maintenance'] : page === 'inventory' ? ['Low stock','In stock'] : [];
+  return '<div class="page-heading"><div><h1>' + labels[page] + '</h1><p>' + (descriptions[page] || 'Manage ' + labels[page].toLowerCase() + ' records.') + '</p></div>' +
+    '<button class="primary" data-add>' + icon('plus') + ' Add ' + singular[page] + '</button></div>' +
+    '<section class="panel"><div class="toolbar"><label class="search">' + icon('search') +
+    '<input id="search" aria-label="Search records" placeholder="Search ' + labels[page].toLowerCase() + '" value="' + escapeHTML(query) + '"></label>' +
+    (filters.length ? '<select id="filter" aria-label="Filter by status"><option value="">All statuses</option>' +
+      filters.map(f => '<option' + (f === filter ? ' selected' : '') + '>' + f + '</option>').join('') + '</select>' : '') +
+    (page === 'appointments' ? '<label class="date-filter">Date <input id="date-filter" type="date" value="' + escapeHTML(dateFilter) + '"></label>' : '') +
+    '</div><div id="list-table">' + listTable() + '</div></section>';
+}
+function render() {
+  const navItem = r =>
+    '<button class="nav-item' + (r === page ? ' active' : '') + '" data-page="' + r + '"' + (r === page ? ' aria-current="page"' : '') + '>' + icon(r) + labels[r] + '</button>';
+  const primary = ['overview','patients','appointments','doctors','bills','rooms','inventory','reports','assistant'];
+  const more = ['calendar','scheduling','notifications','forecasts',...Object.keys(extraSpecs)];
+  document.getElementById('navigation').innerHTML = primary.map(navItem).join('') +
+    '<details class="more-nav"' + (more.includes(page) ? ' open' : '') + '><summary>More modules</summary>' + more.map(navItem).join('') + '</details>';
+  document.getElementById('crumb').textContent = labels[page];
+  const special = {overview:dashboard,assistant:assistantPage,reports:reportsPage,calendar:calendarPage,
+    notifications:notificationsPage,forecasts:insightsPage,scheduling:schedulingPage};
+  document.getElementById('main').innerHTML = special[page] ? special[page]() : listPage();
+}
+function navigate(target) {
+  if (!labels[target]) return;
+  page = target; query = ''; filter = ''; dateFilter = '';
+  if (target === 'notifications' || target === 'forecasts') extraData = null;
+  if (target === 'reports') reportData = null;
+  if (target === 'scheduling') slotResults = null;
+  document.getElementById('sidebar').classList.remove('open'); render(); window.scrollTo(0,0);
+  if (target === 'assistant') {
+    api('assistant/status').then(s => { aiConfigured = s.configured; if (page === 'assistant') render(); })
+      .catch(() => { if (page === 'assistant') toast('Unable to check AI status.'); });
+  }
+  if (target === 'reports') {
+    reportData = null; render();
+    Promise.all([api('reports/summary'),api('analytics')]).then(([data,analytics]) => { reportData = {...data,analytics}; if (page === 'reports') render(); })
+      .catch(() => { if (page === 'reports') { reportData = false; render(); } });
+  }
+  if (target === 'notifications' || target === 'forecasts') {
+    extraData = null; render();
+    api(target === 'notifications' ? 'notifications' : 'insights').then(data => {
+      if (page === target) { extraData = data; render(); }
+    }).catch(() => { if (page === target) { extraData = false; render(); } });
+  }
+  if (target === 'scheduling') { slotResults = null; render(); }
+}
+function reportsPage() {
+  const heading = '<div class="page-heading"><div><h1>Reports</h1><p>Hospital activity and financial totals.</p></div>' +
+    '<div class="row-actions"><a class="secondary" href="/api/reports/export.csv" download>CSV</a>' +
+    '<a class="primary" href="/api/exports/workbook.xlsx" download>Excel</a>' +
+    '<button class="secondary" data-ai-prompt="Summarize monthly revenue and unpaid balances.">AI billing summary</button></div></div>';
+  if (reportData === null) return heading + '<div class="panel empty">Loading reports…</div>';
+  if (!reportData) return heading + '<div class="panel empty">Unable to load reports. Open Reports to retry.</div>';
+  function chart(title, rows, field, format, label='status') {
+    const max = Math.max(1,...rows.map(r => r[field]));
+    return '<section class="panel"><div class="panel-head"><h2>' + title + '</h2></div><div class="chart-body">' +
+      (rows.length ? rows.map(r => '<div class="chart-row"><div><span>' + escapeHTML(r[label]) + '</span><strong>' + format(r[field]) +
+        '</strong></div><div class="bar-track"><div class="bar-fill" style="width:' + (100*r[field]/max) + '%"></div></div></div>').join('') :
+        '<p class="subtext">No data yet.</p>') + '</div></section>';
+  }
+  return heading + '<div class="report-grid">' + chart('Appointments by status',reportData.appointments,'count',String) +
+    chart('Billing by status',reportData.billing,'amount',money) + chart('Rooms by status',reportData.rooms,'count',String) +
+    chart('Monthly revenue',reportData.analytics.revenue,'amount',money,'month') +
+    chart('Department activity',reportData.analytics.departments,'count',String,'name') +
+    '<section class="panel"><div class="panel-head"><h2>Low stock</h2></div><div class="chart-body">' +
+    (reportData.low_stock.length ? reportData.low_stock.map(r => '<p>' + escapeHTML(r.name) + ' · ' + r.quantity + ' ' +
+      escapeHTML(r.unit) + ' (reorder at ' + r.reorder_level + ')</p>').join('') : '<p class="subtext">No low-stock items.</p>') + '</div></section></div>';
+}
+function assistantPage() {
+  const examples = aiExamples;
+  return '<div class="page-heading"><div><h1>AI assistant</h1><p>Ask about hospital operations.</p></div></div>' +
+    '<section class="panel"><div class="panel-head"><div><h2>Operations assistant</h2><p>Answers use aggregate dashboard totals.</p></div></div>' +
+    '<div class="ai-body"><p class="ai-notice">Questions and aggregate totals are sent to OpenAI when you submit. Do not enter patient names or medical details. This assistant does not provide clinical advice.</p>' +
+    (aiConfigured === false ? '<p class="ai-setup">To enable AI, set OPENAI_API_KEY in PowerShell and restart the app.</p>' : '') +
+    '<div class="ai-examples">' + examples.map((s,i) => '<button class="secondary" data-example="' + i + '">' + escapeHTML(s) + '</button>').join('') + '</div>' +
+    '<div class="ai-messages" aria-live="polite">' + aiMessages.map(m => '<div class="ai-message ' + m.role + '"><strong>' +
+      (m.role === 'user' ? 'You' : 'Assistant') + '</strong><p>' + escapeHTML(m.text) + '</p></div>').join('') +
+      (aiBusy ? '<p class="subtext">Preparing response…</p>' : '') + '</div>' +
+    '<form id="ai-form"><label class="field">Language<select id="ai-language">' +
+    ['English','Hindi','Kannada'].map(l => '<option' + (l === aiLanguage ? ' selected' : '') + '>' + l + '</option>').join('') + '</select></label>' +
+    '<label class="field">Your question<textarea id="ai-question" maxlength="1000" rows="3" required placeholder="Ask an administrative question">' +
+    escapeHTML(aiDraft) + '</textarea></label>' +
+    '<button class="primary" type="submit"' + (aiConfigured !== true || aiBusy ? ' disabled' : '') + '>Ask assistant</button></form></div></section>';
+}
+const aiExamples = ['How many appointments are scheduled today?', 'Summarize the unpaid balance.', 'Where are the departments located?', 'Explain the inventory forecast.'];
+document.addEventListener('submit', async e => {
+  if (e.target.id !== 'ai-form') return;
+  e.preventDefault();
+  const question = document.getElementById('ai-question').value.trim();
+  const language = document.getElementById('ai-language').value;
+  if (!question || aiBusy || !aiConfigured) return;
+  aiMessages.push({role:'user',text:question}); aiBusy = true; aiDraft = ''; render();
+  try {
+    const result = await api('assistant',{method:'POST',body:JSON.stringify({question,language})});
+    aiMessages.push({role:'assistant',text:result.answer});
+  } catch (err) { aiMessages.push({role:'assistant',text:err.message}); }
+  finally { aiBusy = false; if (page === 'assistant') render(); }
+});
+const fieldSpecs = {
+  patients:[['name','Full name','text'],['age','Age','number'],['gender','Gender',['Female','Male','Other','Prefer not to say']],['phone','Phone','tel'],['blood_group','Blood group',['O+','O-','A+','A-','B+','B-','AB+','AB-','Unknown']]],
+  doctors:[['name','Doctor name','text'],['specialty','Specialty','text'],['phone','Phone','tel'],['availability','Availability',['On duty','Off duty']],['department_id','Department','departments',true]],
+  appointments:[['patient_id','Patient','patients'],['doctor_id','Doctor','doctors'],['date','Date','date'],['time','Time','time'],['status','Status',['Confirmed','Pending','Completed','Cancelled']],['reason','Reason','text']],
+  bills:[['patient_id','Patient','patients'],['description','Description','text'],['amount','Amount (USD)','number'],['status','Status',['Unpaid','Paid']]],
+  rooms:[['number','Room number','text'],['floor','Floor','number'],['room_type','Room type',['General','Private','Shared','Other']],['status','Status',['Available','Occupied','Maintenance']]],
+  inventory:[['name','Item name','text'],['category','Category','text'],['quantity','Quantity','number'],['reorder_level','Reorder level','number'],['unit','Unit','text']]
+};
+function openForm(id, defaults={}) {
+  const record = id ? lookup(page,id) : defaults;
+  if (!record) return;
+  let fields = (extraSpecs[page] || fieldSpecs[page]).map(([key,label,type,optional]) => {
+    let value = record[key] ?? (['date','admitted_on','paid_on','used_on'].includes(key) ? today() : '');
+    let control;
+    if (Array.isArray(type) || resources.includes(type)) {
+      const options = Array.isArray(type) ? type.map(s => [s,s]) : records[type].map(r => [r.id,recordLabel(type,r)]);
+      control = '<select name="' + key + '"' + (optional ? '' : ' required') + '><option value="">' + (optional ? 'None' : 'Select ' + label.toLowerCase()) + '</option>' +
+        options.map(([v,t]) => '<option value="' + escapeHTML(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + escapeHTML(t) + '</option>').join('') + '</select>';
+    } else {
+      const limits = key === 'age' ? ' min="0" max="130" step="1"' : key === 'amount' ? ' min="0" max="100000000" step="0.01"' :
+        ['floor','quantity','reorder_level'].includes(key) ? ' min="0" max="' + (key === 'floor' ? 100 : 100000000) + '" step="1"' : '';
+      control = '<input name="' + key + '" type="' + type + '" value="' + escapeHTML(value) + '"' + (optional ? '' : ' required') + limits + '>';
+    }
+    return '<label class="field">' + label + control + '</label>';
+  }).join('');
+  if (!id && ['shifts','doctor_schedules'].includes(page)) {
+    fields += '<label class="field">Repeat weekly<select name="repeat_weeks">' +
+      Array.from({length:12},(_,i) => '<option value="' + (i+1) + '">' + (i+1) + ' week(s)</option>').join('') + '</select></label>';
+  }
+  const root = document.getElementById('modal-root');
+  root.innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><form id="record-form">' +
+    '<div class="modal-head"><h2 id="modal-title">' + (id ? 'Edit ' : 'Add ') + singular[page] + '</h2><button type="button" class="icon-button" data-close aria-label="Close">' + icon('close') + '</button></div>' +
+    '<div class="fields">' + fields + '<div class="form-error" id="form-error" role="alert"></div></div>' +
+    '<div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button><button class="primary" type="submit">Save record</button></div></form></section></div>';
+  document.getElementById('record-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const submit = e.currentTarget.querySelector('[type=submit]'); submit.disabled = true;
+    try {
+      const data = Object.fromEntries(new FormData(e.currentTarget));
+      await api(page + (id ? '/' + id : ''),{method:id ? 'PUT' : 'POST',body:JSON.stringify(data)});
+      await refresh(); closeModal(); render(); toast('Record saved.');
+    } catch (err) { document.getElementById('form-error').textContent = err.message; submit.disabled = false; }
+  });
+  root.querySelector('input,select')?.focus();
+}
+function closeModal() { document.getElementById('modal-root').innerHTML = ''; }
+function confirmDelete(id) {
+  const root = document.getElementById('modal-root');
+  root.innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="delete-title">' +
+    '<div class="modal-head"><h2 id="delete-title">Delete ' + singular[page] + '?</h2><button class="icon-button" data-close aria-label="Close">' + icon('close') + '</button></div>' +
+    '<div class="fields"><p>This permanently removes the record.</p><div class="form-error" id="delete-error" role="alert"></div></div>' +
+    '<div class="modal-foot"><button class="secondary" data-close>Cancel</button><button class="danger" id="confirm-delete">Delete record</button></div></section></div>';
+  document.getElementById('confirm-delete').addEventListener('click',async e => {
+    e.currentTarget.disabled = true;
+    try { await api(page + '/' + id,{method:'DELETE'}); await refresh(); closeModal(); render(); toast('Record deleted.'); }
+    catch (err) { document.getElementById('delete-error').textContent = err.message; document.getElementById('confirm-delete').disabled = false; }
+  });
+  root.querySelector('[data-close]').focus();
+}
+document.addEventListener('click',e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.page) navigate(b.dataset.page);
+  else if (b.dataset.aiPrompt) { aiDraft = b.dataset.aiPrompt; navigate('assistant'); }
+  else if (b.dataset.calDay) { calendarDay = b.dataset.calDay; render(); }
+  else if (b.dataset.month) {
+    calendarMonth = new Date(calendarMonth.getFullYear(),calendarMonth.getMonth()+Number(b.dataset.month),1);
+    calendarDay = localDate(calendarMonth); render();
+  }
+  else if (b.dataset.calEdit) { navigate('appointments'); openForm(Number(b.dataset.calEdit)); }
+  else if (b.dataset.payBill) { const bill = Number(b.dataset.payBill); navigate('payments'); openForm(null,{bill_id:bill}); }
+  else if (b.hasAttribute('data-explain-slots')) {
+    const button = b; button.disabled = true;
+    api('assistant/slots',{method:'POST',body:JSON.stringify({doctor_id:slotResults.doctor_id,date:slotResults.date})})
+      .then(r => { const el = document.getElementById('slot-explanation'); if (el) el.textContent = r.answer; })
+      .catch(err => { const el = document.getElementById('slot-explanation'); if (el) el.textContent = err.message; })
+      .finally(() => { button.disabled = false; });
+  }
+  else if (b.dataset.example !== undefined) {
+    const input = document.getElementById('ai-question'); aiDraft = aiExamples[Number(b.dataset.example)]; input.value = aiDraft; input.focus();
+  }
+  else if (b.hasAttribute('data-add')) openForm();
+  else if (b.dataset.edit) openForm(Number(b.dataset.edit));
+  else if (b.dataset.delete) confirmDelete(Number(b.dataset.delete));
+  else if (b.hasAttribute('data-close')) closeModal();
+});
+document.addEventListener('submit',async e => {
+  if (e.target.id !== 'slots-form') return;
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(e.target));
+  try {
+    const result = await api('scheduling/slots?doctor_id=' + encodeURIComponent(data.doctor_id) + '&date=' + encodeURIComponent(data.date));
+    slotResults = {...result,...data}; if (page === 'scheduling') render();
+  } catch (err) { toast(err.message); }
+});
+document.addEventListener('input',e => {
+  if (e.target.id === 'search') { query = e.target.value; document.getElementById('list-table').innerHTML = listTable(); }
+  if (e.target.id === 'ai-question') aiDraft = e.target.value;
+});
+document.addEventListener('change',e => {
+  if (e.target.id === 'ai-language') aiLanguage = e.target.value;
+  if (e.target.id === 'filter') { filter = e.target.value; document.getElementById('list-table').innerHTML = listTable(); }
+  if (e.target.id === 'date-filter') { dateFilter = e.target.value; document.getElementById('list-table').innerHTML = listTable(); }
+});
+document.addEventListener('keydown',e => { if (e.key === 'Escape') { closeModal(); document.getElementById('sidebar').classList.remove('open'); } });
+document.getElementById('menu-button').innerHTML = icon('menu');
+document.getElementById('menu-button').onclick = () => document.getElementById('sidebar').classList.toggle('open');
+document.getElementById('workspace-icon').innerHTML = icon('hospital');
+document.getElementById('header-date').textContent = new Date().toLocaleDateString(undefined,{weekday:'short',month:'short',day:'numeric',year:'numeric'});
+try {
+  if (localStorage.getItem('medflow-theme') === 'dark') document.documentElement.classList.add('dark');
+  document.getElementById('theme-toggle').onclick = () => {
+    const dark = document.documentElement.classList.toggle('dark');
+    localStorage.setItem('medflow-theme',dark ? 'dark' : 'light');
+  };
+} catch (_) { /* Theme preference is optional. */ }
+refresh().then(render).catch(err => { document.getElementById('main').innerHTML = '<div class="panel empty">Unable to load records. Please reload the page.</div>'; toast(err.message); });
