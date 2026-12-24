@@ -156,4 +156,16 @@ button:disabled{opacity:.55;cursor:not-allowed}
 .dark .nav-item,.dark .stat-label,.dark .person-name{color:var(--ink)}
 .dark .nav-item:hover,.dark .nav-item.active,.dark .ai-message.user{background:var(--soft);color:var(--ink)}
 .dark .bar-track{background:var(--line)}
+.auth-required{background:var(--bg)}
+.auth-required .sidebar,.auth-required .topbar{display:none}
+.auth-required .shell{margin-left:0}
+.auth-required .main{min-height:100vh;display:grid;place-items:center;padding:24px}
+.login-card{width:min(440px,100%);background:var(--white);border:1px solid var(--line);border-radius:16px;padding:30px;box-shadow:var(--shadow);display:grid;gap:15px}
+.login-card h1{font-size:26px}
+.login-card form{display:grid;gap:13px}
+.login-card .primary{width:100%}
+.login-mark{width:48px;height:48px}
+.signout{font-size:12px;padding:7px 10px}
+.dark .login-card{background:var(--white);border-color:var(--line)}
+@media(max-width:440px){.top-right{gap:6px}.top-right .admin-avatar{display:none}.top-right .signout{padding:6px 8px;font-size:11px}}
 @media(max-width:600px){.cal-day{min-height:48px;padding:5px}.cal-day span{font-size:9px}}

@@ -12,7 +12,7 @@ from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import Request, HTTPCookieProcessor, build_opener
 
 import app
 import ai_assistant
@@ -24,11 +24,21 @@ class MedFlowTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.original_db = app.DB
         app.DB = Path(cls.temp.name) / 'test.sqlite3'
+        cls.env_patch = patch.dict(os.environ, {
+            'MEDFLOW_ADMIN_USERNAME': 'testadmin',
+            'MEDFLOW_ADMIN_PASSWORD': 'test-password-123',
+        })
+        cls.env_patch.start()
         app.initialize()
         cls.server = ThreadingHTTPServer(('127.0.0.1', 0), app.Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         cls.base = f'http://127.0.0.1:{cls.server.server_port}'
+        cls.opener = build_opener(HTTPCookieProcessor())
+        login = Request(cls.base + '/api/auth/login', data=json.dumps({
+            'username': 'testadmin', 'password': 'test-password-123'
+        }).encode(), headers={'Content-Type': 'application/json'})
+        cls.opener.open(login).close()
 
     @classmethod
     def tearDownClass(cls):
@@ -36,6 +46,7 @@ class MedFlowTests(unittest.TestCase):
         cls.server.server_close()
         cls.thread.join()
         app.DB = cls.original_db
+        cls.env_patch.stop()
         cls.temp.cleanup()
 
     def request(self, path, method='GET', data=None):
@@ -43,10 +54,72 @@ class MedFlowTests(unittest.TestCase):
         req = Request(self.base + '/api/' + path, data=body, method=method,
                       headers={'Content-Type': 'application/json'})
         try:
-            with urlopen(req) as response:
+            with self.opener.open(req) as response:
                 return response.status, json.load(response)
         except HTTPError as exc:
             return exc.code, json.load(exc)
+
+    def test_staff_login_roles_and_account_management(self):
+        anonymous = build_opener(HTTPCookieProcessor())
+        with anonymous.open(self.base + '/api/auth/status') as response:
+            self.assertTrue(json.load(response)['configured'])
+        with self.assertRaises(HTTPError) as unauthenticated:
+            anonymous.open(self.base + '/api/patients')
+        self.assertEqual(unauthenticated.exception.code, 401)
+
+        status, created = self.request('users', 'POST', {
+            'username': 'reception1', 'full_name': 'Reception Staff',
+            'password': 'reception-password-1', 'role': 'receptionist',
+        })
+        self.assertEqual(status, 201)
+        staff_id = created['id']
+        audit_status, initial_log = self.request('audit')
+        self.assertEqual(audit_status, 200)
+        self.assertTrue(any(row['action'] == 'created staff account' and row['entity_id'] == staff_id for row in initial_log))
+        staff = build_opener(HTTPCookieProcessor())
+
+        def staff_request(path, method='GET', data=None):
+            body = json.dumps(data).encode() if data is not None else None
+            req = Request(self.base + '/api/' + path, data=body, method=method,
+                          headers={'Content-Type': 'application/json'})
+            try:
+                with staff.open(req) as response:
+                    return response.status, json.load(response)
+            except HTTPError as exc:
+                return exc.code, json.load(exc)
+
+        self.assertEqual(staff_request('auth/login', 'POST', {
+            'username': 'reception1', 'password': 'reception-password-1',
+        })[0], 200)
+        self.assertEqual(staff_request('patients')[0], 200)
+        self.assertEqual(staff_request('bills')[0], 403)
+
+        status, edited = self.request(f'users/{staff_id}', 'PUT', {
+            'full_name': 'Billing Staff', 'role': 'billing',
+            'password': 'billing-password-123',
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(edited['role'], 'billing')
+        self.assertEqual(staff_request('patients')[0], 401)
+        self.assertEqual(staff_request('auth/login', 'POST', {
+            'username': 'reception1', 'password': 'reception-password-1',
+        })[0], 401)
+        self.assertEqual(staff_request('auth/login', 'POST', {
+            'username': 'reception1', 'password': 'billing-password-123',
+        })[0], 200)
+        self.assertEqual(staff_request('bills')[0], 200)
+        self.assertEqual(staff_request('rooms')[0], 403)
+        self.assertEqual(staff_request('audit')[0], 403)
+
+        self.assertEqual(self.request('users/1', 'PUT', {'active': 0})[0], 400)
+        self.assertEqual(self.request(f'users/{staff_id}', 'PUT', {'active': 0})[0], 200)
+        actions = [row['action'] for row in self.request('audit')[1] if row['entity_id'] == staff_id]
+        self.assertIn('reset password for staff account', actions)
+        self.assertIn('deactivated staff account', actions)
+        self.assertEqual(staff_request('bills')[0], 401)
+        self.assertEqual(staff_request('auth/login', 'POST', {
+            'username': 'reception1', 'password': 'billing-password-123',
+        })[0], 401)
 
     def test_seed_is_idempotent(self):
         app.initialize()
@@ -72,7 +145,7 @@ class MedFlowTests(unittest.TestCase):
         self.assertEqual(self.request('bills', 'POST', bill)[0], 400)
 
     def test_static_page(self):
-        with urlopen(self.base + '/') as response:
+        with self.opener.open(self.base + '/') as response:
             self.assertIn(b'MedFlow', response.read())
 
     def test_all_resource_operations(self):
@@ -155,7 +228,7 @@ class MedFlowTests(unittest.TestCase):
             status, summary = self.request('reports/summary')
             self.assertEqual(status, 200)
             self.assertTrue(any(r['name'] == 'Example towels' for r in summary['low_stock']))
-            with urlopen(self.base + '/api/reports/export.csv') as response:
+            with self.opener.open(self.base + '/api/reports/export.csv') as response:
                 self.assertIn(b'Example towels', response.read())
         finally:
             for resource, ident in reversed(created):
@@ -211,9 +284,9 @@ class MedFlowTests(unittest.TestCase):
                 self.assertIn('available_times', generate.call_args.args[1])
                 self.assertEqual(self.request('assistant', 'POST', dict(question='Summarize',language='Kannada'))[0], 200)
                 self.assertIn('Kannada', generate.call_args.args[0])
-        with urlopen(self.base + '/api/bills/1/invoice.pdf') as response:
+        with self.opener.open(self.base + '/api/bills/1/invoice.pdf') as response:
             self.assertTrue(response.read().startswith(b'%PDF-1.4'))
-        with urlopen(self.base + '/api/exports/workbook.xlsx') as response:
+        with self.opener.open(self.base + '/api/exports/workbook.xlsx') as response:
             with zipfile.ZipFile(io.BytesIO(response.read())) as workbook:
                 for name in workbook.namelist():
                     ET.fromstring(workbook.read(name))

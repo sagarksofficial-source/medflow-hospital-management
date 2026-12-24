@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import ai_assistant
 import extended
 import exports
+import auth
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get('MEDFLOW_DATABASE_PATH', ROOT / 'medflow.sqlite3'))
@@ -52,6 +53,7 @@ def initialize():
         ''')
         db.executescript((ROOT / 'db' / 'examples_schema.sql').read_text(encoding='utf-8'))
         extended.initialize(db)
+        auth.initialize(db)
         if not db.execute("SELECT 1 FROM settings WHERE key='operations_seeded'").fetchone():
             db.executemany('INSERT OR IGNORE INTO rooms (number,floor,room_type,status) VALUES (?,?,?,?)', [
                 ('101', 1, 'General', 'Available'), ('102', 1, 'General', 'Occupied'),
@@ -155,7 +157,18 @@ def report_summary():
         }
 
 
+def record_activity(db, actor, action, entity, entity_id=None):
+    """Record a staff action without copying patient or billing details."""
+    db.execute('''INSERT INTO activity_log
+                  (actor_user_id,actor_name,actor_role,action,entity,entity_id)
+                  VALUES (?,?,?,?,?,?)''',
+               (actor.get('id'), actor.get('full_name') or actor.get('username') or 'Unknown staff',
+                actor.get('role', 'unknown'), action, entity, entity_id))
+
+
 class Handler(SimpleHTTPRequestHandler):
+    login_attempts = {}
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(STATIC), **kwargs)
 
@@ -167,6 +180,163 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def token(self):
+        from http.cookies import SimpleCookie
+        cookie = SimpleCookie()
+        try:
+            cookie.load(self.headers.get('Cookie', ''))
+            return cookie['medflow_session'].value if 'medflow_session' in cookie else None
+        except Exception:
+            return None
+
+    def actor(self):
+        with connect() as db:
+            return auth.find_session(db, self.token())
+
+    def set_session_cookie(self, token, max_age):
+        secure = '; Secure' if os.environ.get('MEDFLOW_COOKIE_SECURE', '').lower() in ('1','true','yes') else ''
+        self.send_header('Set-Cookie', f'medflow_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}')
+
+    def auth_required(self):
+        actor = self.actor()
+        if not actor:
+            self.send_json(401, {'error':'Sign in to continue.'})
+            return None
+        return actor
+
+    def has_access(self, actor, resource):
+        if auth.can_access(actor['role'], resource):
+            return True
+        self.send_json(403, {'error':'Your staff role does not have access to this section.'})
+        return False
+
+    def read_json(self, maximum=8192):
+        length = int(self.headers.get('Content-Length', 0))
+        if not 0 < length <= maximum:
+            raise ValueError('Invalid request size.')
+        value = json.loads(self.rfile.read(length))
+        if not isinstance(value, dict):
+            raise ValueError('Invalid request.')
+        return value
+
+    def auth_status(self):
+        with connect() as db:
+            return self.send_json(200, {'configured': bool(db.execute('SELECT 1 FROM users WHERE role=\'admin\' AND active=1').fetchone())})
+
+    def login(self):
+        try:
+            data = self.read_json()
+            username = data.get('username','')
+            password = data.get('password','')
+            if not isinstance(username,str) or not isinstance(password,str) or len(username)>80 or len(password)>256:
+                raise ValueError('Enter a valid username and password.')
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return self.send_json(400, {'error':str(exc)})
+        now = datetime.now().timestamp()
+        ip = self.client_address[0]
+        attempts = [stamp for stamp in self.login_attempts.get(ip,[]) if now-stamp < 60]
+        if len(attempts) >= 8:
+            self.login_attempts[ip] = attempts
+            return self.send_json(429, {'error':'Too many sign-in attempts. Wait one minute and try again.'})
+        with connect() as db:
+            user = db.execute('SELECT * FROM users WHERE username=? AND active=1',(username,)).fetchone()
+            valid = auth.verify_password(password,user['password_hash']) if user else False
+            if not valid:
+                attempts.append(now)
+                self.login_attempts[ip] = attempts
+                return self.send_json(401, {'error':'Username or password is incorrect.'})
+            self.login_attempts.pop(ip,None)
+            record_activity(db, dict(user), 'signed in', 'session')
+            token, expires = auth.issue_session(db,user['id'])
+            safe = {k:user[k] for k in ('id','username','full_name','role')}
+        body = json.dumps({'user':safe}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type','application/json; charset=utf-8')
+        self.send_header('Content-Length',str(len(body)))
+        self.set_session_cookie(token, expires-int(datetime.now().timestamp()))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def logout(self):
+        actor = self.actor()
+        with connect() as db:
+            if actor:
+                record_activity(db, actor, 'signed out', 'session')
+            auth.revoke_session(db,self.token())
+        self.send_response(200)
+        self.send_header('Content-Type','application/json; charset=utf-8')
+        self.send_header('Set-Cookie','medflow_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0')
+        self.send_header('Content-Length','11')
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+
+    def users_endpoint(self, ident=None, editing=False):
+        actor = self.auth_required()
+        if not actor:
+            return
+        if actor['role'] != 'admin':
+            return self.send_json(403, {'error':'Only an administrator can manage staff accounts.'})
+        if self.command == 'GET':
+            with connect() as db:
+                rows = db.execute('SELECT id,username,full_name,role,active,created_at FROM users ORDER BY username').fetchall()
+            return self.send_json(200,[dict(row) for row in rows])
+        try:
+            data = self.read_json()
+            with connect() as db:
+                user = db.execute('SELECT * FROM users WHERE id=?',(ident,)).fetchone() if ident else None
+                if editing and not user:
+                    return self.send_json(404, {'error':'Staff account not found.'})
+                if editing:
+                    role = data.get('role',user['role'])
+                    full_name = data.get('full_name',user['full_name'])
+                    if not isinstance(role,str):
+                        raise ValueError('Choose a valid role.')
+                    if not isinstance(full_name,str) or not 2 <= len(full_name.strip()) <= 100:
+                        raise ValueError('Enter a name between 2 and 100 characters.')
+                    active = int(data.get('active',user['active']))
+                    if role not in auth.ROLES or active not in (0,1):
+                        raise ValueError('Choose a valid role and active status.')
+                    if ident == actor['id'] and not active:
+                        raise ValueError('You cannot deactivate your own account.')
+                    if user['role']=='admin' and (role!='admin' or not active):
+                        count = db.execute('SELECT COUNT(*) FROM users WHERE role=\'admin\' AND active=1').fetchone()[0]
+                        if count <= 1:
+                            raise ValueError('Keep at least one active administrator.')
+                    password = data.get('password','')
+                    if not isinstance(password,str):
+                        raise ValueError('Password must be text.')
+                    if password:
+                        if ident == actor['id']:
+                            raise ValueError('Sign out and ask another administrator to reset your password.')
+                        if len(password) < 12 or len(password) > 256:
+                            raise ValueError('Password must be between 12 and 256 characters.')
+                        db.execute('UPDATE users SET full_name=?,role=?,active=?,password_hash=? WHERE id=?',
+                                   (full_name.strip(),role,active,auth.hash_password(password),ident))
+                        db.execute('DELETE FROM auth_sessions WHERE user_id=?',(ident,))
+                    else:
+                        db.execute('UPDATE users SET full_name=?,role=?,active=? WHERE id=?',
+                                   (full_name.strip(),role,active,ident))
+                    result = {'id':ident,'username':user['username'],'full_name':full_name.strip(),'role':role,'active':active}
+                    if password:
+                        action = 'reset password for staff account'
+                    elif not active:
+                        action = 'deactivated staff account'
+                    elif not user['active']:
+                        action = 'activated staff account'
+                    else:
+                        action = 'updated staff account'
+                    record_activity(db, actor, action, 'staff account', ident)
+                else:
+                    auth.create_user(db,data.get('username',''),data.get('full_name',''),
+                                     data.get('password',''),data.get('role',''))
+                    result = {'id':db.execute('SELECT id FROM users WHERE username=?',(data['username'].strip(),)).fetchone()[0]}
+                    record_activity(db, actor, 'created staff account', 'staff account', result['id'])
+            return self.send_json(200 if editing else 201,result)
+        except sqlite3.IntegrityError:
+            return self.send_json(409, {'error':'That username is already in use.'})
+        except (ValueError,TypeError,KeyError) as exc:
+            return self.send_json(400, {'error':str(exc)})
+
     def route(self):
         parts = urlparse(self.path).path.strip('/').split('/')
         if len(parts) not in (2, 3) or parts[0] != 'api' or parts[1] not in SCHEMAS:
@@ -177,6 +347,44 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == '/api/auth/status':
+            return self.auth_status()
+        if path == '/api/auth/me':
+            actor = self.auth_required()
+            return self.send_json(200, {'user':{k:actor[k] for k in ('id','username','full_name','role')}}) if actor else None
+        if path == '/api/users':
+            return self.users_endpoint()
+        if not path.startswith('/api/'):
+            return super().do_GET()
+        actor = self.auth_required()
+        if not actor:
+            return
+        if path == '/api/audit':
+            if actor['role'] != 'admin':
+                return self.send_json(403, {'error':'Only an administrator can view the activity log.'})
+            with connect() as db:
+                rows = db.execute('''SELECT id,actor_name,actor_role,action,entity,entity_id,occurred_at
+                                     FROM activity_log ORDER BY id DESC LIMIT 500''').fetchall()
+            return self.send_json(200, [dict(row) for row in rows])
+        if path == '/api/assistant/status':
+            if not self.has_access(actor,'assistant'):
+                return
+            return self.send_json(200, {'configured':ai_assistant.configured()})
+        if path == '/api/assistant' and not self.has_access(actor,'assistant'):
+            return
+        if path.startswith('/api/reports') or path == '/api/analytics' or path == '/api/exports/workbook.xlsx':
+            if not auth.can_open(actor['role'],'reports'):
+                return self.send_json(403, {'error':'Your staff role cannot view reports.'})
+        if path in ('/api/insights','/api/notifications'):
+            page = 'forecasts' if path.endswith('/insights') else 'notifications'
+            if not auth.can_open(actor['role'],page):
+                return self.send_json(403, {'error':'Your staff role cannot view this section.'})
+        if path == '/api/scheduling/slots' and not auth.can_open(actor['role'],'scheduling'):
+            return self.send_json(403, {'error':'Your staff role cannot view schedules.'})
+        if path == '/api/assistant/slots' and not auth.can_open(actor['role'],'scheduling'):
+            return self.send_json(403, {'error':'Your staff role cannot request schedule suggestions.'})
+        if path.startswith('/api/bills/') and path.endswith('/invoice.pdf') and not auth.can_access(actor['role'],'bills'):
+            return self.send_json(403, {'error':'Your staff role cannot view invoices.'})
         if path == '/api/analytics':
             with connect() as db:
                 return self.send_json(200, extended.analytics(db))
@@ -230,13 +438,11 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if urlparse(self.path).path == '/api/assistant/status':
-            return self.send_json(200, {'configured': ai_assistant.configured()})
-        if not urlparse(self.path).path.startswith('/api/'):
-            return super().do_GET()
         resource, ident = self.route()
         if not resource:
             return self.send_json(404, {'error': 'Record not found.'})
+        if not self.has_access(actor,resource):
+            return
         with connect() as db:
             if ident is None:
                 rows = db.execute(f'SELECT * FROM {resource} ORDER BY id DESC').fetchall()
@@ -244,7 +450,7 @@ class Handler(SimpleHTTPRequestHandler):
             row = db.execute(f'SELECT * FROM {resource} WHERE id=?', (ident,)).fetchone()
             return self.send_json(200, dict(row)) if row else self.send_json(404, {'error': 'Record not found.'})
 
-    def save(self, editing):
+    def save(self, editing, actor):
         resource, ident = self.route()
         if not resource or (editing and ident is None) or (not editing and ident is not None):
             return self.send_json(404, {'error': 'Record not found.'})
@@ -275,13 +481,15 @@ class Handler(SimpleHTTPRequestHandler):
                     marks = ','.join('?' for _ in values)
                     ident = db.execute(f'INSERT INTO {resource} ({fields}) VALUES ({marks})', tuple(values.values())).lastrowid
                 extended.after_save(db, resource, ident, values, old)
+                record_activity(db, actor, 'updated record' if editing else 'created record', resource, ident)
                 first_id = ident
                 for week in range(1, weeks):
                     repeated = {**values, 'date': (date.fromisoformat(values['date']) + timedelta(weeks=week)).isoformat()}
                     extended.before_save(db, resource, repeated, None)
                     fields = ','.join(repeated)
                     marks = ','.join('?' for _ in repeated)
-                    db.execute(f'INSERT INTO {resource} ({fields}) VALUES ({marks})', tuple(repeated.values()))
+                    repeated_id = db.execute(f'INSERT INTO {resource} ({fields}) VALUES ({marks})', tuple(repeated.values())).lastrowid
+                    record_activity(db, actor, 'created repeated record', resource, repeated_id)
             return self.send_json(200 if editing else 201, {'id': first_id, 'count':weeks})
         except (ValueError, TypeError, OverflowError, json.JSONDecodeError) as exc:
             return self.send_json(400, {'error': str(exc)})
@@ -290,11 +498,32 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(400, {'error': message})
 
     def do_POST(self):
+        path = urlparse(self.path).path
+        if path == '/api/auth/login':
+            return self.login()
+        if path == '/api/auth/logout':
+            if not self.auth_required():
+                return
+            return self.logout()
+        if path == '/api/users':
+            return self.users_endpoint()
+        actor = self.auth_required()
+        if not actor:
+            return
+        if path == '/api/assistant/slots' and not auth.can_open(actor['role'],'scheduling'):
+            return self.send_json(403, {'error':'Your staff role cannot request schedule suggestions.'})
+        if path == '/api/assistant' and not self.has_access(actor,'assistant'):
+            return
         if urlparse(self.path).path == '/api/assistant/slots':
             return self.suggest_slot()
         if urlparse(self.path).path == '/api/assistant':
             return self.ask_assistant()
-        self.save(False)
+        resource, _ = self.route()
+        if not resource:
+            return self.send_json(404, {'error':'Record not found.'})
+        if not self.has_access(actor,resource):
+            return
+        self.save(False, actor)
 
     def ask_assistant(self):
         try:
@@ -359,12 +588,30 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json(502, {'error':str(exc)})
 
     def do_PUT(self):
-        self.save(True)
+        if urlparse(self.path).path.startswith('/api/users/'):
+            parts = urlparse(self.path).path.strip('/').split('/')
+            if len(parts)!=3 or not parts[2].isdigit():
+                return self.send_json(404, {'error':'Staff account not found.'})
+            return self.users_endpoint(int(parts[2]),True)
+        actor = self.auth_required()
+        if not actor:
+            return
+        resource,_ = self.route()
+        if not resource:
+            return self.send_json(404, {'error':'Record not found.'})
+        if not self.has_access(actor,resource):
+            return
+        self.save(True, actor)
 
     def do_DELETE(self):
+        actor = self.auth_required()
+        if not actor:
+            return
         resource, ident = self.route()
         if not resource or ident is None:
             return self.send_json(404, {'error': 'Record not found.'})
+        if not self.has_access(actor,resource):
+            return
         try:
             with connect() as db:
                 old = db.execute(f'SELECT * FROM {resource} WHERE id=?',(ident,)).fetchone()
@@ -372,6 +619,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if not cursor.rowcount:
                     return self.send_json(404, {'error': 'Record not found.'})
                 extended.after_delete(db, resource, old)
+                record_activity(db, actor, 'deleted record', resource, ident)
             return self.send_json(200, {'ok': True})
         except sqlite3.IntegrityError:
             return self.send_json(409, {'error': 'This record is referenced by another record and cannot be deleted.'})

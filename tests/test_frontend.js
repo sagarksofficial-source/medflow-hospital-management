@@ -11,13 +11,16 @@ function element(id) {
   });
   return elements.get(id);
 }
-const document = {getElementById:element,addEventListener(){},documentElement:element('html')};
+const document = {getElementById:element,addEventListener(){},documentElement:element('html'),body:element('body')};
 const fetch = async url => {
   let data = [];
+  if (url.includes('/auth/status')) data = {configured:true};
+  if (url.includes('/auth/me')) data = {user:{id:1,username:'admin',full_name:'Admin User',role:'admin'}};
   if (url.includes('/reports/summary')) data = {appointments:[],billing:[],rooms:[],low_stock:[]};
   if (url.includes('/analytics')) data = {revenue:[],departments:[],balances:[]};
   if (url.includes('/insights')) data = {demand:[],inventory:[]};
   if (url.includes('/notifications')) data = {upcoming:[],low_stock:[]};
+  if (url.includes('/audit')) data = [];
   if (url.includes('/assistant/status')) data = {configured:false};
   return {ok:true,json:async () => data};
 };
@@ -27,7 +30,7 @@ for (const file of ['static/extended.js','static/app.js']) vm.runInContext(fs.re
 const tick = () => new Promise(resolve => setImmediate(resolve));
 (async () => {
   await tick();
-  assert.match(element('main').innerHTML,/Welcome to MedFlow/);
+  assert.match(element('main').innerHTML,/Welcome, Admin/);
   const pages = vm.runInContext('Object.keys(labels)',context);
   for (const page of pages) {
     vm.runInContext('navigate(' + JSON.stringify(page) + ')',context);

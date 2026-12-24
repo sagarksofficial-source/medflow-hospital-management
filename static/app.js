@@ -19,18 +19,36 @@ paths.assistant = '<path d="m12 2 2.3 6.7L21 11l-6.7 2.3L12 20l-2.3-6.7L3 11l6.7
 paths.rooms = '<path d="M3 19V6M3 14h18v5M3 10h15a3 3 0 0 1 3 3v1M6 10V7h5v3M3 19v2M21 19v2"/>';
 paths.inventory = '<path d="m3 7 9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/>';
 paths.reports = '<path d="M4 3v18h17M8 16v-5M13 16V6M18 16V9"/>';
+paths.audit = paths.reports;
 for (const key of Object.keys(extraSpecs)) paths[key] = paths.reports;
 for (const key of ['calendar','notifications','forecasts','scheduling']) paths[key] = paths.appointments;
 const icon = name => '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">' + (paths[name] || '') + '</svg>';
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const labels = {overview:'Overview',patients:'Patients',appointments:'Appointments',doctors:'Doctors',bills:'Billing',rooms:'Rooms',inventory:'Inventory',reports:'Reports',assistant:'AI assistant',
-  ...extraLabels,calendar:'Calendar',notifications:'Notifications',forecasts:'Forecasts',scheduling:'Slot suggestions'};
+  ...extraLabels,calendar:'Calendar',notifications:'Notifications',forecasts:'Forecasts',scheduling:'Slot suggestions',users:'Staff accounts',audit:'Activity log'};
 const singular = {patients:'patient',appointments:'appointment',doctors:'doctor',bills:'bill',rooms:'room',inventory:'item',...extraSingular};
 const resources = ['patients','appointments','doctors','bills','rooms','inventory',...Object.keys(extraSpecs)];
 let records = Object.fromEntries(resources.map(r => [r,[]]));
 let page = 'overview', query = '', filter = '', dateFilter = '', toastTimer;
 let reportData = null;
+let auditData = null;
 let aiConfigured = null, aiMessages = [], aiBusy = false, aiDraft = '', aiLanguage = 'English';
+let currentUser = null, userRecords = [];
+const rolePages = {
+  admin:['*'],
+  receptionist:['overview','patients','doctors','appointments','rooms','beds','stays','queue','transport','calendar','scheduling','notifications'],
+  clinician:['overview','patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue','calendar','scheduling'],
+  billing:['overview','patients','bills','payments','claims','expenses','departments','reports'],
+  inventory:['overview','inventory','stock_usage','notifications','forecasts']
+};
+const roleResources = {
+  admin:resources,
+  receptionist:['patients','doctors','appointments','rooms','departments','doctor_schedules','beds','stays','queue','transport'],
+  clinician:['patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue'],
+  billing:['patients','bills','departments','payments','claims','expenses'],
+  inventory:['inventory','stock_usage']
+};
+const canPage = target => Boolean(currentUser && (rolePages[currentUser.role]?.includes('*') || rolePages[currentUser.role]?.includes(target)));
 const localDate = d => d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
 const today = () => localDate(new Date());
 const prettyDate = value => new Date(value + 'T12:00:00').toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});
@@ -46,12 +64,18 @@ function toast(message) {
 async function api(path, options={}) {
   const response = await fetch('/api/' + path, { ...options, headers:{'Content-Type':'application/json',...options.headers} });
   const data = await response.json();
+  if (response.status === 401 && currentUser && path !== 'auth/login') {
+    currentUser = null;
+    showLogin(true,'Your session ended. Please sign in again.');
+  }
   if (!response.ok) throw new Error(data.error || 'Unable to complete the request.');
   return data;
 }
 async function refresh() {
-  const data = await Promise.all(resources.map(r => api(r)));
-  resources.forEach((r,i) => records[r] = data[i]);
+  const allowed = roleResources[currentUser.role] || [];
+  resources.forEach(r => { if (!allowed.includes(r)) records[r] = []; });
+  const data = await Promise.all(allowed.map(r => api(r)));
+  allowed.forEach((r,i) => records[r] = data[i]);
 }
 function avatar(name) {
   const clean = name.replace(/^Dr\.\s*/,'');
@@ -94,23 +118,26 @@ function dashboard() {
   const onDuty = records.doctors.filter(d => d.availability === 'On duty');
   const unpaid = records.bills.filter(b => b.status === 'Unpaid').reduce((sum,b) => sum + b.amount,0);
   const rows = todays.slice(0,5).map(a => [person(nameOf('patients',a.patient_id)),escapeHTML(nameOf('doctors',a.doctor_id)),prettyTime(a.time),badge(a.status)]);
-  return '<section class="hero"><div class="hero-content"><div class="eyebrow">Hospital overview</div><h1>Welcome to MedFlow</h1><p>Your hospital activity at a glance.</p></div>' + art() + '</section>' +
-    '<section class="stats">' + stat('Total patients',records.patients.length,'Registered patients','patients','teal') +
-    stat("Today's appointments",todays.length,'Scheduled for today','appointments','blue') +
-    stat('Doctors on duty',onDuty.length,'Currently available','doctors','purple') +
-    stat('Outstanding bills',money(unpaid),'Unpaid balance','wallet','amber') + '</section>' +
-    '<div class="dashboard-grid"><section class="panel"><div class="panel-head"><div><h2>Today’s appointments</h2><p>' + prettyDate(today()) +
-    '</p></div><button class="link-button" data-page="appointments">View all ' + icon('arrow') + '</button></div>' +
-    table(['Patient','Doctor','Time','Status'],rows) + '</section>' +
-    '<section class="panel"><div class="panel-head"><div><h2>Doctors on duty</h2><p>Available staff</p></div></div><div class="doctor-list">' +
-    (onDuty.length ? onDuty.map(d => '<div class="doctor-row">' + avatar(d.name) + '<div><div class="person-name">' + escapeHTML(d.name) +
-      '</div><div class="person-meta">' + escapeHTML(d.specialty) + '</div></div><span class="duty-dot"></span></div>').join('') : '<div class="empty">No doctors on duty.</div>') +
-    '</div><div class="panel-foot"><button class="link-button" data-page="doctors">View doctors ' + icon('arrow') + '</button></div></section></div>' +
-    '<section class="panel operations-panel"><div class="panel-head"><div><h2>Operations</h2><p>Room and supply overview</p></div></div>' +
-    '<div class="operations-grid"><div><strong>' + records.rooms.filter(r => r.status === 'Available').length + ' rooms available</strong>' +
-    '<button class="link-button" data-page="rooms">Manage rooms ' + icon('arrow') + '</button></div><div><strong>' +
-    records.inventory.filter(r => r.quantity <= r.reorder_level).length + ' low-stock items</strong><button class="link-button" data-page="inventory">Manage inventory ' +
-    icon('arrow') + '</button></div></div></section>';
+  const stats = [
+    canPage('patients') && stat('Total patients',records.patients.length,'Registered patients','patients','teal'),
+    canPage('appointments') && stat("Today's appointments",todays.length,'Scheduled for today','appointments','blue'),
+    canPage('doctors') && stat('Doctors on duty',onDuty.length,'Currently available','doctors','purple'),
+    canPage('bills') && stat('Outstanding bills',money(unpaid),'Unpaid balance','wallet','amber'),
+    canPage('rooms') && stat('Available rooms',records.rooms.filter(r => r.status==='Available').length,'Ready for use','rooms','teal'),
+    canPage('inventory') && stat('Low-stock items',records.inventory.filter(r => r.quantity<=r.reorder_level).length,'Need attention','inventory','amber')
+  ].filter(Boolean).join('');
+  const visits = canPage('appointments') && canPage('patients') && canPage('doctors');
+  const doctors = canPage('doctors');
+  const roomCard = canPage('rooms') ? '<div><strong>' + records.rooms.filter(r => r.status === 'Available').length + ' rooms available</strong><button class="link-button" data-page="rooms">Manage rooms ' + icon('arrow') + '</button></div>' : '';
+  const stockCard = canPage('inventory') ? '<div><strong>' + records.inventory.filter(r => r.quantity <= r.reorder_level).length + ' low-stock items</strong><button class="link-button" data-page="inventory">Manage inventory ' + icon('arrow') + '</button></div>' : '';
+  return '<section class="hero"><div class="hero-content"><div class="eyebrow">Hospital overview</div><h1>Welcome, ' + escapeHTML(currentUser.full_name.split(' ')[0]) + '</h1><p>Your hospital activity at a glance.</p></div>' + art() + '</section>' +
+    '<section class="stats">' + stats + '</section>' +
+    ((visits || doctors) ? '<div class="dashboard-grid">' +
+      (visits ? '<section class="panel"><div class="panel-head"><div><h2>Today’s appointments</h2><p>' + prettyDate(today()) + '</p></div><button class="link-button" data-page="appointments">View all ' + icon('arrow') + '</button></div>' + table(['Patient','Doctor','Time','Status'],rows) + '</section>' : '') +
+      (doctors ? '<section class="panel"><div class="panel-head"><div><h2>Doctors on duty</h2><p>Available staff</p></div></div><div class="doctor-list">' +
+      (onDuty.length ? onDuty.map(d => '<div class="doctor-row">' + avatar(d.name) + '<div><div class="person-name">' + escapeHTML(d.name) + '</div><div class="person-meta">' + escapeHTML(d.specialty) + '</div></div><span class="duty-dot"></span></div>').join('') : '<div class="empty">No doctors on duty.</div>') +
+      '</div><div class="panel-foot"><button class="link-button" data-page="doctors">View doctors ' + icon('arrow') + '</button></div></section>' : '') + '</div>' : '') +
+    ((roomCard || stockCard) ? '<section class="panel operations-panel"><div class="panel-head"><div><h2>Operations</h2><p>Room and supply overview</p></div></div><div class="operations-grid">' + roomCard + stockCard + '</div></section>' : '');
 }
 const columns = {
   patients:['Patient','Age','Gender','Blood group','Phone','Actions'],
@@ -173,21 +200,27 @@ function listPage() {
 function render() {
   const navItem = r =>
     '<button class="nav-item' + (r === page ? ' active' : '') + '" data-page="' + r + '"' + (r === page ? ' aria-current="page"' : '') + '>' + icon(r) + labels[r] + '</button>';
-  const primary = ['overview','patients','appointments','doctors','bills','rooms','inventory','reports','assistant'];
+  const primary = ['overview','patients','appointments','doctors','bills','rooms','inventory','reports','assistant','audit'];
   const more = ['calendar','scheduling','notifications','forecasts',...Object.keys(extraSpecs)];
-  document.getElementById('navigation').innerHTML = primary.map(navItem).join('') +
-    '<details class="more-nav"' + (more.includes(page) ? ' open' : '') + '><summary>More modules</summary>' + more.map(navItem).join('') + '</details>';
+  document.getElementById('navigation').innerHTML = primary.filter(canPage).map(navItem).join('') +
+    (currentUser.role === 'admin' ? navItem('users') : '') +
+    (more.some(canPage) ? '<details class="more-nav"' + (more.includes(page) ? ' open' : '') + '><summary>More modules</summary>' + more.filter(canPage).map(navItem).join('') + '</details>' : '');
   document.getElementById('crumb').textContent = labels[page];
-  const special = {overview:dashboard,assistant:assistantPage,reports:reportsPage,calendar:calendarPage,
-    notifications:notificationsPage,forecasts:insightsPage,scheduling:schedulingPage};
+  const special = {overview:dashboard,assistant:assistantPage,reports:reportsPage,audit:auditPage,calendar:calendarPage,
+    notifications:notificationsPage,forecasts:insightsPage,scheduling:schedulingPage,users:usersPage};
   document.getElementById('main').innerHTML = special[page] ? special[page]() : listPage();
 }
 function navigate(target) {
-  if (!labels[target]) return;
+  if (!labels[target] || (target !== 'users' && !canPage(target)) || (target === 'users' && currentUser.role !== 'admin')) return;
   page = target; query = ''; filter = ''; dateFilter = '';
   if (target === 'notifications' || target === 'forecasts') extraData = null;
   if (target === 'reports') reportData = null;
   if (target === 'scheduling') slotResults = null;
+  if (target === 'audit') {
+    auditData = null; render();
+    api('audit').then(data => { auditData = data; if (page === 'audit') render(); })
+      .catch(() => { auditData = false; if (page === 'audit') render(); });
+  }
   document.getElementById('sidebar').classList.remove('open'); render(); window.scrollTo(0,0);
   if (target === 'assistant') {
     api('assistant/status').then(s => { aiConfigured = s.configured; if (page === 'assistant') render(); })
@@ -205,12 +238,74 @@ function navigate(target) {
     }).catch(() => { if (page === target) { extraData = false; render(); } });
   }
   if (target === 'scheduling') { slotResults = null; render(); }
+  if (target === 'users') {
+    userRecords = null; render();
+    api('users').then(data => { userRecords = data; if (page==='users') render(); })
+      .catch(() => { userRecords = false; if (page==='users') render(); });
+  }
+}
+function usersPage() {
+  const heading = '<div class="page-heading"><div><h1>Staff accounts</h1><p>Create accounts and assign a staff role.</p></div>' +
+    '<button class="primary" data-add-user>Add staff account</button></div>';
+  if (userRecords === null) return heading + '<section class="panel empty">Loading accounts…</section>';
+  if (userRecords === false) return heading + '<section class="panel empty">Unable to load staff accounts.</section>';
+  const rows = userRecords.map(u => [escapeHTML(u.full_name),escapeHTML(u.username),escapeHTML(u.role),
+    u.active ? badge('Active') : badge('Inactive'),
+    '<div class="row-actions"><button class="secondary" data-edit-user="' + u.id + '">Edit</button>' +
+      (u.id === currentUser.id ? 'Current account' : '<button class="secondary" data-reset-user="' + u.id + '">Reset password</button>' +
+      '<button class="secondary" data-toggle-user="' + u.id + '" data-active="' + u.active + '">' + (u.active ? 'Deactivate' : 'Activate') + '</button>') + '</div>']);
+  return heading + '<section class="panel">' + table(['Name','Username','Role','Status','Access'],rows) +
+    '<div class="chart-body"><p>Passwords are set when an account is created. Administrators can reset another staff member’s password here.</p></div></section>';
+}
+function auditPage() {
+  const heading = '<div class="page-heading"><div><h1>Activity log</h1><p>Recent staff sign-ins and record changes. Record contents are not stored here.</p></div></div>';
+  if (auditData === null) return heading + '<section class="panel empty">Loading activity…</section>';
+  if (auditData === false) return heading + '<section class="panel empty">Unable to load activity. Open Activity log to retry.</section>';
+  const rows = auditData.map(entry => {
+    const time = new Date(entry.occurred_at);
+    const shownTime = Number.isNaN(time.getTime()) ? entry.occurred_at : time.toLocaleString();
+    return [escapeHTML(shownTime),escapeHTML(entry.actor_name),escapeHTML(entry.actor_role),
+      escapeHTML(entry.action),escapeHTML(entry.entity),entry.entity_id == null ? '—' : escapeHTML(entry.entity_id)];
+  });
+  return heading + '<section class="panel">' + table(['Time','Staff member','Role','Action','Area','Record ID'],rows) +
+    '<div class="panel-foot">Showing up to 500 recent actions.</div></section>';
+}
+function showLogin(configured, message='') {
+  document.body.classList.add('auth-required');
+  document.getElementById('main').innerHTML = '<section class="login-card"><div class="brand-mark login-mark"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="M16 5h8v11h11v8H24v11h-8V24H5v-8h11z" fill="currentColor"/></svg></div>' +
+    '<h1>Sign in to MedFlow</h1><p class="subtext">' + (configured ? 'Enter your staff account details.' : 'Set up the first administrator account to continue.') + '</p>' +
+    (!configured ? '<div class="ai-setup">In PowerShell, set MEDFLOW_ADMIN_USERNAME and MEDFLOW_ADMIN_PASSWORD, then restart MedFlow. Use a password with at least 12 characters.</div>' : '') +
+    '<form id="login-form"><label class="field">Username<input name="username" autocomplete="username" required></label>' +
+    '<label class="field">Password<input name="password" type="password" autocomplete="current-password" required></label>' +
+    '<div class="form-error" id="login-error" role="alert">' + escapeHTML(message) + '</div>' +
+    '<button class="primary" type="submit"' + (configured ? '' : ' disabled') + '>Sign in</button></form></section>';
+}
+function updateUserHeader() {
+  document.getElementById('signed-in-name').textContent = currentUser.full_name;
+  document.getElementById('signed-in-role').textContent = currentUser.role.charAt(0).toUpperCase() + currentUser.role.slice(1);
+  document.getElementById('admin-avatar').textContent = currentUser.full_name.split(/\s+/).slice(0,2).map(w => w[0]).join('').toUpperCase();
+}
+async function startApp() {
+  document.body.classList.add('auth-required');
+  let status;
+  try { status = await api('auth/status'); }
+  catch (_) { return showLogin(false,'MedFlow could not connect to the server. Restart it and try again.'); }
+  try {
+    const session = await api('auth/me');
+    currentUser = session.user;
+  } catch (_) {
+    return showLogin(status.configured);
+  }
+  document.body.classList.remove('auth-required');
+  updateUserHeader();
+  try { await refresh(); render(); }
+  catch (err) { currentUser = null; document.body.classList.add('auth-required'); showLogin(status.configured,err.message); }
 }
 function reportsPage() {
   const heading = '<div class="page-heading"><div><h1>Reports</h1><p>Hospital activity and financial totals.</p></div>' +
     '<div class="row-actions"><a class="secondary" href="/api/reports/export.csv" download>CSV</a>' +
     '<a class="primary" href="/api/exports/workbook.xlsx" download>Excel</a>' +
-    '<button class="secondary" data-ai-prompt="Summarize monthly revenue and unpaid balances.">AI billing summary</button></div></div>';
+    (currentUser.role === 'admin' ? '<button class="secondary" data-ai-prompt="Summarize monthly revenue and unpaid balances.">AI billing summary</button>' : '') + '</div></div>';
   if (reportData === null) return heading + '<div class="panel empty">Loading reports…</div>';
   if (!reportData) return heading + '<div class="panel empty">Unable to load reports. Open Reports to retry.</div>';
   function chart(title, rows, field, format, label='status') {
@@ -321,6 +416,45 @@ document.addEventListener('click',e => {
   const b = e.target.closest('button');
   if (!b) return;
   if (b.dataset.page) navigate(b.dataset.page);
+  else if (b.id === 'signout') {
+    api('auth/logout',{method:'POST',body:'{}'}).finally(() => { currentUser = null; records = Object.fromEntries(resources.map(r => [r,[]])); showLogin(true); });
+  }
+  else if (b.hasAttribute('data-add-user')) {
+    document.getElementById('modal-root').innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="user-title"><form id="user-form">' +
+      '<div class="modal-head"><h2 id="user-title">Add staff account</h2><button type="button" class="icon-button" data-close>×</button></div>' +
+      '<div class="fields"><label class="field">Full name<input name="full_name" required maxlength="100"></label>' +
+      '<label class="field">Username<input name="username" required minlength="3" maxlength="80" autocomplete="off"></label>' +
+      '<label class="field">Role<select name="role" required><option value="receptionist">Receptionist</option><option value="clinician">Clinician</option><option value="billing">Billing</option><option value="inventory">Inventory</option><option value="admin">Administrator</option></select></label>' +
+      '<label class="field">Password<input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password"></label>' +
+      '<div id="user-error" class="form-error" role="alert"></div></div><div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button><button class="primary">Create account</button></div></form></section></div>';
+  }
+  else if (b.dataset.toggleUser) {
+    const row = userRecords.find(u => u.id === Number(b.dataset.toggleUser));
+    if (!row) return;
+    api('users/' + row.id,{method:'PUT',body:JSON.stringify({active:row.active ? 0 : 1})})
+      .then(() => api('users')).then(data => { userRecords = data; render(); })
+      .catch(err => toast(err.message));
+  }
+  else if (b.dataset.editUser) {
+    const row = userRecords.find(u => u.id === Number(b.dataset.editUser));
+    if (!row) return;
+    const roleOptions = ['admin','receptionist','clinician','billing','inventory'].map(role =>
+      '<option value="' + role + '"' + (row.role === role ? ' selected' : '') + '>' + role[0].toUpperCase() + role.slice(1) + '</option>').join('');
+    document.getElementById('modal-root').innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="edit-user-title"><form id="edit-user-form" data-user-id="' + row.id + '">' +
+      '<div class="modal-head"><h2 id="edit-user-title">Edit staff account</h2><button type="button" class="icon-button" data-close>×</button></div>' +
+      '<div class="fields"><label class="field">Full name<input name="full_name" required minlength="2" maxlength="100" value="' + escapeHTML(row.full_name) + '"></label>' +
+      '<label class="field">Role<select name="role">' + roleOptions + '</select></label>' +
+      '<div id="edit-user-error" class="form-error" role="alert"></div></div><div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button><button class="primary">Save changes</button></div></form></section></div>';
+  }
+  else if (b.dataset.resetUser) {
+    const id = Number(b.dataset.resetUser);
+    document.getElementById('modal-root').innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="reset-title"><form id="reset-password-form">' +
+      '<div class="modal-head"><h2 id="reset-title">Reset staff password</h2><button type="button" class="icon-button" data-close>×</button></div>' +
+      '<div class="fields"><label class="field">New password<input name="password" type="password" minlength="12" maxlength="256" required autocomplete="new-password"></label>' +
+      '<div id="reset-error" class="form-error" role="alert"></div></div><div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button>' +
+      '<button class="primary">Reset password</button></div></form></section></div>';
+    document.getElementById('reset-password-form').dataset.userId = id;
+  }
   else if (b.dataset.aiPrompt) { aiDraft = b.dataset.aiPrompt; navigate('assistant'); }
   else if (b.dataset.calDay) { calendarDay = b.dataset.calDay; render(); }
   else if (b.dataset.month) {
@@ -345,6 +479,76 @@ document.addEventListener('click',e => {
   else if (b.hasAttribute('data-close')) closeModal();
 });
 document.addEventListener('submit',async e => {
+  if (e.target.id === 'login-form') {
+    e.preventDefault();
+    const submit = e.target.querySelector('[type=submit]'); submit.disabled = true;
+    try {
+      const data = Object.fromEntries(new FormData(e.target));
+      const result = await api('auth/login',{method:'POST',body:JSON.stringify(data)});
+      currentUser = result.user;
+      document.body.classList.remove('auth-required');
+      updateUserHeader();
+      await refresh();
+      page = 'overview'; render();
+    } catch (err) {
+      currentUser = null;
+      document.body.classList.add('auth-required');
+      const error = document.getElementById('login-error');
+      if (error) error.textContent = err.message;
+      submit.disabled = false;
+    }
+    return;
+  }
+  if (e.target.id === 'user-form') {
+    e.preventDefault();
+    const submit = e.target.querySelector('[type=submit]'); submit.disabled = true;
+    try {
+      await api('users',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(e.target)))});
+      document.getElementById('modal-root').innerHTML = '';
+      userRecords = await api('users'); render(); toast('Staff account created.');
+    } catch (err) {
+      const error = document.getElementById('user-error');
+      if (error) error.textContent = err.message;
+      submit.disabled = false;
+    }
+    return;
+  }
+  if (e.target.id === 'reset-password-form') {
+    e.preventDefault();
+    const form = e.target, submit = form.querySelector('button.primary');
+    submit.disabled = true;
+    try {
+      await api('users/' + form.dataset.userId,{method:'PUT',body:JSON.stringify(Object.fromEntries(new FormData(form)))});
+      document.getElementById('modal-root').innerHTML = '';
+      userRecords = await api('users'); render(); toast('Password reset. The staff member must sign in again.');
+    } catch (err) {
+      document.getElementById('reset-error').textContent = err.message;
+      submit.disabled = false;
+    }
+    return;
+  }
+  if (e.target.id === 'edit-user-form') {
+    e.preventDefault();
+    const form = e.target, submit = form.querySelector('button.primary');
+    submit.disabled = true;
+    try {
+      const updated = await api('users/' + form.dataset.userId,{method:'PUT',body:JSON.stringify(Object.fromEntries(new FormData(form)))});
+      document.getElementById('modal-root').innerHTML = '';
+      if (updated.id === currentUser.id) {
+        currentUser = {id:updated.id,username:updated.username,full_name:updated.full_name,role:updated.role};
+        updateUserHeader();
+        await refresh();
+      }
+      userRecords = currentUser.role === 'admin' ? await api('users') : [];
+      if ((page === 'users' && currentUser.role !== 'admin') || (page !== 'users' && !canPage(page))) page = 'overview';
+      render(); toast('Staff account updated.');
+    } catch (err) {
+      const error = document.getElementById('edit-user-error');
+      if (error) error.textContent = err.message;
+      submit.disabled = false;
+    }
+    return;
+  }
   if (e.target.id !== 'slots-form') return;
   e.preventDefault();
   const data = Object.fromEntries(new FormData(e.target));
@@ -374,4 +578,4 @@ try {
     localStorage.setItem('medflow-theme',dark ? 'dark' : 'light');
   };
 } catch (_) { /* Theme preference is optional. */ }
-refresh().then(render).catch(err => { document.getElementById('main').innerHTML = '<div class="panel empty">Unable to load records. Please reload the page.</div>'; toast(err.message); });
+startApp().catch(err => showLogin(false,err.message));
