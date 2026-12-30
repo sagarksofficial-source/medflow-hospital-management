@@ -129,6 +129,12 @@ def revoke_session(db, token):
                    (hashlib.sha256(token.encode()).hexdigest(),))
 
 
+def update_password(db, user_id, current_token, password):
+    db.execute('UPDATE users SET password_hash=? WHERE id=?', (hash_password(password), user_id))
+    digest = hashlib.sha256(current_token.encode()).hexdigest() if current_token else ''
+    db.execute('DELETE FROM auth_sessions WHERE user_id=? AND token_hash<>?', (user_id, digest))
+
+
 def can_access(role, resource):
     allowed = ROLE_DATA.get(role, set())
     return allowed == '*' or resource in allowed

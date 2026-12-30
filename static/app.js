@@ -419,6 +419,16 @@ document.addEventListener('click',e => {
   else if (b.id === 'signout') {
     api('auth/logout',{method:'POST',body:'{}'}).finally(() => { currentUser = null; records = Object.fromEntries(resources.map(r => [r,[]])); showLogin(true); });
   }
+  else if (b.id === 'change-password') {
+    document.getElementById('modal-root').innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="change-password-title"><form id="change-password-form">' +
+      '<div class="modal-head"><h2 id="change-password-title">Change password</h2><button type="button" class="icon-button" data-close aria-label="Close">×</button></div>' +
+      '<div class="fields"><label class="field">Current password<input name="current_password" type="password" autocomplete="current-password" required maxlength="256"></label>' +
+      '<label class="field">New password<input name="new_password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>' +
+      '<label class="field">Confirm new password<input name="confirm_password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>' +
+      '<div id="change-password-error" class="form-error" role="alert"></div></div><div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button>' +
+      '<button class="primary">Update password</button></div></form></section></div>';
+    document.querySelector('#change-password-form input')?.focus();
+  }
   else if (b.hasAttribute('data-add-user')) {
     document.getElementById('modal-root').innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="user-title"><form id="user-form">' +
       '<div class="modal-head"><h2 id="user-title">Add staff account</h2><button type="button" class="icon-button" data-close>×</button></div>' +
@@ -523,6 +533,26 @@ document.addEventListener('submit',async e => {
       userRecords = await api('users'); render(); toast('Password reset. The staff member must sign in again.');
     } catch (err) {
       document.getElementById('reset-error').textContent = err.message;
+      submit.disabled = false;
+    }
+    return;
+  }
+  if (e.target.id === 'change-password-form') {
+    e.preventDefault();
+    const form = e.target, submit = form.querySelector('button.primary');
+    const values = Object.fromEntries(new FormData(form));
+    const error = document.getElementById('change-password-error');
+    if (values.new_password !== values.confirm_password) {
+      error.textContent = 'The new passwords do not match.';
+      return;
+    }
+    submit.disabled = true;
+    try {
+      await api('auth/password',{method:'POST',body:JSON.stringify(values)});
+      document.getElementById('modal-root').innerHTML = '';
+      toast('Password changed. Other sign-in sessions were ended.');
+    } catch (err) {
+      error.textContent = err.message;
       submit.disabled = false;
     }
     return;

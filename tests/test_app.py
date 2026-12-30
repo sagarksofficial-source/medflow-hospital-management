@@ -121,6 +121,42 @@ class MedFlowTests(unittest.TestCase):
             'username': 'reception1', 'password': 'billing-password-123',
         })[0], 401)
 
+        self.assertEqual(self.request('users', 'POST', {
+            'username': 'admin2', 'full_name': 'Second Administrator',
+            'password': 'admin2-password-1', 'role': 'admin',
+        })[0], 201)
+        account = build_opener(HTTPCookieProcessor())
+        other_session = build_opener(HTTPCookieProcessor())
+
+        def account_request(opener, path, method='GET', data=None):
+            body = json.dumps(data).encode() if data is not None else None
+            req = Request(self.base + '/api/' + path, data=body, method=method,
+                          headers={'Content-Type': 'application/json'})
+            try:
+                with opener.open(req) as response:
+                    return response.status, json.load(response)
+            except HTTPError as exc:
+                return exc.code, json.load(exc)
+
+        credentials = {'username': 'admin2', 'password': 'admin2-password-1'}
+        self.assertEqual(account_request(account, 'auth/login', 'POST', credentials)[0], 200)
+        self.assertEqual(account_request(other_session, 'auth/login', 'POST', credentials)[0], 200)
+        self.assertEqual(account_request(account, 'auth/password', 'POST', {
+            'current_password': 'wrong-password-123', 'new_password': 'admin2-password-2',
+        })[0], 400)
+        self.assertEqual(account_request(account, 'auth/password', 'POST', {
+            'current_password': 'admin2-password-1', 'new_password': 'short',
+        })[0], 400)
+        self.assertEqual(account_request(account, 'auth/password', 'POST', {
+            'current_password': 'admin2-password-1', 'new_password': 'admin2-password-2',
+        })[0], 200)
+        self.assertEqual(account_request(account, 'audit')[0], 200)
+        self.assertEqual(account_request(other_session, 'audit')[0], 401)
+        self.assertEqual(account_request(build_opener(HTTPCookieProcessor()), 'auth/login', 'POST', credentials)[0], 401)
+        self.assertEqual(account_request(build_opener(HTTPCookieProcessor()), 'auth/login', 'POST', {
+            'username': 'admin2', 'password': 'admin2-password-2',
+        })[0], 200)
+
     def test_seed_is_idempotent(self):
         app.initialize()
         status, patients = self.request('patients')

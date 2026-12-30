@@ -270,6 +270,29 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b'{"ok":true}')
 
+    def change_password(self, actor):
+        try:
+            data = self.read_json()
+            current = data.get('current_password', '')
+            new = data.get('new_password', '')
+            if not isinstance(current,str) or not isinstance(new,str):
+                raise ValueError('Enter both passwords as text.')
+            if len(current) > 256:
+                raise ValueError('Current password is incorrect.')
+            if not 12 <= len(new) <= 256:
+                raise ValueError('New password must be between 12 and 256 characters.')
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            return self.send_json(400, {'error':str(exc)})
+        with connect() as db:
+            user = db.execute('SELECT password_hash FROM users WHERE id=? AND active=1',(actor['id'],)).fetchone()
+            if not user or not auth.verify_password(current,user['password_hash']):
+                return self.send_json(400, {'error':'Current password is incorrect.'})
+            if current == new:
+                return self.send_json(400, {'error':'Choose a new password different from your current password.'})
+            auth.update_password(db, actor['id'], self.token(), new)
+            record_activity(db, actor, 'changed own password', 'staff account', actor['id'])
+        return self.send_json(200, {'ok':True})
+
     def users_endpoint(self, ident=None, editing=False):
         actor = self.auth_required()
         if not actor:
@@ -505,6 +528,9 @@ class Handler(SimpleHTTPRequestHandler):
             if not self.auth_required():
                 return
             return self.logout()
+        if path == '/api/auth/password':
+            actor = self.auth_required()
+            return self.change_password(actor) if actor else None
         if path == '/api/users':
             return self.users_endpoint()
         actor = self.auth_required()
