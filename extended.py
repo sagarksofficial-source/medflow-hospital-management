@@ -17,20 +17,24 @@ SCHEMAS = {
     'claims': ('bill_id', 'provider', 'reference', 'status'),
     'expenses': ('description', 'category', 'amount', 'date'),
     'stock_usage': ('item_id', 'quantity', 'used_on'),
+    'medications': ('name', 'strength', 'form', 'unit_price', 'stock_quantity', 'reorder_level', 'status'),
+    'prescriptions': ('patient_id', 'doctor_id', 'medication_id', 'dose', 'frequency', 'duration_days', 'quantity', 'prescribed_on', 'status', 'instructions'),
 }
 REFERENCES = {
     'department_id': 'departments', 'staff_id': 'staff', 'doctor_id': 'doctors',
-    'room_id': 'rooms', 'bed_id': 'beds', 'patient_id': 'patients',
+    'room_id': 'rooms', 'bed_id': 'beds', 'patient_id': 'patients', 'medication_id': 'medications',
     'appointment_id': 'appointments', 'bill_id': 'bills', 'item_id': 'inventory',
 }
-OPTIONAL = {'discharged_on', 'check_out', 'vehicle'}
-DATES = {'date', 'admitted_on', 'discharged_on', 'paid_on', 'used_on'}
+OPTIONAL = {'discharged_on', 'check_out', 'vehicle', 'instructions'}
+DATES = {'date', 'admitted_on', 'discharged_on', 'paid_on', 'used_on', 'prescribed_on'}
 TIMES = {'start_time', 'end_time', 'check_in', 'check_out', 'time'}
 CHOICES = {
     'beds': ('condition', ('Ready', 'Maintenance')),
     'queue': ('status', ('Waiting', 'Called', 'Served', 'Cancelled')),
     'transport': ('status', ('Requested', 'Booked', 'Completed', 'Cancelled')),
     'claims': ('status', ('Draft', 'Submitted', 'Approved', 'Rejected')),
+    'medications': ('status', ('Active', 'Inactive')),
+    'prescriptions': ('status', ('Active', 'Dispensed', 'Cancelled')),
 }
 
 
@@ -49,14 +53,24 @@ def initialize(db):
     CREATE TABLE IF NOT EXISTS claims (id INTEGER PRIMARY KEY AUTOINCREMENT, bill_id INTEGER NOT NULL REFERENCES bills(id), provider TEXT NOT NULL, reference TEXT NOT NULL, status TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS expenses (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, category TEXT NOT NULL, amount REAL NOT NULL, date TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS stock_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL REFERENCES inventory(id), quantity INTEGER NOT NULL, used_on TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS medications (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, strength TEXT NOT NULL, form TEXT NOT NULL, unit_price REAL NOT NULL CHECK(unit_price >= 0), stock_quantity INTEGER NOT NULL CHECK(stock_quantity >= 0), reorder_level INTEGER NOT NULL CHECK(reorder_level >= 0), status TEXT NOT NULL CHECK(status IN ('Active','Inactive')), UNIQUE(name,strength,form));
+    CREATE TABLE IF NOT EXISTS prescriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER NOT NULL REFERENCES patients(id), doctor_id INTEGER NOT NULL REFERENCES doctors(id), medication_id INTEGER NOT NULL REFERENCES medications(id), dose TEXT NOT NULL, frequency TEXT NOT NULL, duration_days INTEGER NOT NULL CHECK(duration_days > 0), quantity INTEGER NOT NULL CHECK(quantity > 0), prescribed_on TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Active','Dispensed','Cancelled')), instructions TEXT NOT NULL DEFAULT '');
     CREATE INDEX IF NOT EXISTS idx_schedule_day ON doctor_schedules(doctor_id,date);
     CREATE INDEX IF NOT EXISTS idx_stays_bed ON stays(bed_id,discharged_on);
     CREATE INDEX IF NOT EXISTS idx_payment_bill ON payments(bill_id);
+    CREATE INDEX IF NOT EXISTS idx_prescriptions_patient ON prescriptions(patient_id,prescribed_on);
     """)
     if 'department_id' not in {row['name'] for row in db.execute('PRAGMA table_info(doctors)')}:
         db.execute('ALTER TABLE doctors ADD COLUMN department_id INTEGER REFERENCES departments(id)')
     if 'vehicle' not in {row['name'] for row in db.execute('PRAGMA table_info(transport)')}:
         db.execute('ALTER TABLE transport ADD COLUMN vehicle TEXT')
+    if not db.execute("SELECT 1 FROM settings WHERE key='medication_catalog_seeded'").fetchone():
+        db.executemany('INSERT OR IGNORE INTO medications (name,strength,form,unit_price,stock_quantity,reorder_level,status) VALUES (?,?,?,?,?,?,?)', [
+            ('Paracetamol','500 mg','Tablet',0.10,80,20,'Active'),
+            ('Amoxicillin','250 mg','Capsule',0.25,30,10,'Active'),
+            ('Oral rehydration salts','20.5 g','Sachet',0.50,45,12,'Active'),
+        ])
+        db.execute("INSERT INTO settings VALUES ('medication_catalog_seeded','1')")
 
 
 def seed(db):
@@ -116,23 +130,25 @@ def validate(resource, data):
         value = data.get(field)
         if value is None or str(value).strip() == '':
             if field in OPTIONAL:
-                values[field] = None
+                values[field] = '' if field == 'instructions' else None
                 continue
             raise ValueError(field.replace('_',' ').title() + ' is required.')
-        if field in REFERENCES or field in ('quantity','slot_minutes'):
+        if field in REFERENCES or field in ('quantity','slot_minutes','duration_days','stock_quantity','reorder_level'):
             try:
                 value = int(str(value))
             except (ValueError, TypeError):
                 raise ValueError(field + ' must be a whole number.') from None
-            if not 1 <= value <= 100000000:
-                raise ValueError(field + ' must be positive.')
-        elif field == 'amount':
+            minimum = 0 if field in ('stock_quantity','reorder_level') else 1
+            if not minimum <= value <= 100000000:
+                raise ValueError(field + (' cannot be negative.' if minimum == 0 else ' must be positive.'))
+        elif field in ('amount','unit_price'):
             try:
                 value = round(float(value), 2)
             except (ValueError, TypeError, OverflowError):
                 raise ValueError('Enter a valid amount.') from None
-            if not 0 < value <= 100000000:
-                raise ValueError('Amount must be positive.')
+            minimum = 0 if field == 'unit_price' else 0.000001
+            if not minimum <= value <= 100000000:
+                raise ValueError('Enter a valid non-negative price.' if field == 'unit_price' else 'Amount must be positive.')
         else:
             value = str(value).strip()
         if field in DATES:
@@ -150,6 +166,8 @@ def validate(resource, data):
         field, options = CHOICES[resource]
         if values[field] not in options:
             raise ValueError('Invalid ' + field + '.')
+    if resource == 'medications' and values['form'] not in ('Tablet','Capsule','Liquid','Injection','Topical','Sachet','Other'):
+        raise ValueError('Choose a valid medication form.')
     if 'start_time' in values and values['end_time'] <= values['start_time']:
         raise ValueError('End time must be after start time on the same day.')
     if resource == 'doctor_schedules' and values['slot_minutes'] not in (15, 30, 45, 60):
@@ -181,6 +199,14 @@ def before_save(db, resource, values, ident):
         if field in values and values[field] is not None:
             if not db.execute('SELECT 1 FROM ' + table + ' WHERE id=?',(values[field],)).fetchone():
                 raise ValueError('Select an existing ' + table.replace('_',' ') + ' record.')
+    if resource == 'prescriptions':
+        medication = db.execute('SELECT status FROM medications WHERE id=?',(values['medication_id'],)).fetchone()
+        if values['status'] == 'Active' and medication['status'] != 'Active':
+            raise ValueError('Choose an active medication for a new or active prescription.')
+        if values['status'] == 'Dispensed':
+            raise ValueError('Use the dispense action to mark a prescription as dispensed.')
+        if old and old['status'] == 'Dispensed':
+            raise ValueError('A dispensed prescription cannot be edited.')
     if resource == 'appointments':
         if values['status'] != 'Cancelled' and db.execute(
             "SELECT 1 FROM appointments WHERE doctor_id=? AND date=? AND time=? AND status<>'Cancelled' AND (? IS NULL OR id<>?)",
@@ -264,6 +290,36 @@ def after_delete(db, resource, old):
         db.execute('UPDATE inventory SET quantity=quantity+? WHERE id=?',(old['quantity'],old['item_id']))
 
 
+def dispense_prescription(db, ident):
+    row = db.execute('''SELECT p.id,p.status,p.patient_id,p.medication_id,p.quantity,
+                               m.status AS medication_status,m.name,m.strength,m.unit_price
+                        FROM prescriptions p JOIN medications m ON m.id=p.medication_id
+                        WHERE p.id=?''',(ident,)).fetchone()
+    if not row:
+        raise LookupError('Prescription not found.')
+    if row['status'] != 'Active':
+        raise ValueError('Only active prescriptions can be dispensed.')
+    if row['medication_status'] != 'Active':
+        raise ValueError('This medication is inactive.')
+    cursor = db.execute('''UPDATE medications SET stock_quantity=stock_quantity-?
+                           WHERE id=? AND status='Active' AND stock_quantity>=?''',
+                        (row['quantity'],row['medication_id'],row['quantity']))
+    if not cursor.rowcount:
+        raise ValueError('There is not enough medication stock to dispense this prescription.')
+    prescription = db.execute("UPDATE prescriptions SET status='Dispensed' WHERE id=? AND status='Active'",(ident,))
+    if not prescription.rowcount:
+        raise ValueError('This prescription is no longer active.')
+    bill_amount = round(row['unit_price'] * row['quantity'],2)
+    description = f"Medication: {row['name']} {row['strength']} x {row['quantity']}"
+    bill_status = 'Unpaid' if bill_amount else 'Paid'
+    bill_id = db.execute('INSERT INTO bills (patient_id,description,amount,status) VALUES (?,?,?,?)',
+                         (row['patient_id'],description,bill_amount,bill_status)).lastrowid
+    if bill_status == 'Paid':
+        sync_bill(db,bill_id)
+    return {'id':ident,'status':'Dispensed','medication_id':row['medication_id'],
+            'quantity':row['quantity'],'bill_id':bill_id,'bill_amount':bill_amount}
+
+
 def slots(db, doctor_id, day):
     try:
         day = date.fromisoformat(day).isoformat()
@@ -333,4 +389,5 @@ def notifications(db):
         if now <= when <= end:
             upcoming.append(dict(row))
     low = [dict(r) for r in db.execute('SELECT name,quantity,reorder_level,unit FROM inventory WHERE quantity<=reorder_level ORDER BY name')]
-    return {'upcoming':upcoming,'low_stock':low}
+    medication_low = [dict(r) for r in db.execute("SELECT id,name,strength,stock_quantity,reorder_level FROM medications WHERE status='Active' AND stock_quantity<=reorder_level ORDER BY name")]
+    return {'upcoming':upcoming,'low_stock':low,'medication_low_stock':medication_low}

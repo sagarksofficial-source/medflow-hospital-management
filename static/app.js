@@ -37,16 +37,16 @@ let currentUser = null, userRecords = [];
 const rolePages = {
   admin:['*'],
   receptionist:['overview','patients','doctors','appointments','rooms','beds','stays','queue','transport','calendar','scheduling','notifications'],
-  clinician:['overview','patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue','calendar','scheduling'],
+  clinician:['overview','patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue','calendar','scheduling','medications','prescriptions'],
   billing:['overview','patients','bills','payments','claims','expenses','departments','reports'],
-  inventory:['overview','inventory','stock_usage','notifications','forecasts']
+  inventory:['overview','inventory','stock_usage','notifications','forecasts','medications','prescriptions']
 };
 const roleResources = {
   admin:resources,
   receptionist:['patients','doctors','appointments','rooms','departments','doctor_schedules','beds','stays','queue','transport'],
-  clinician:['patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue'],
+  clinician:['patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue','medications','prescriptions'],
   billing:['patients','bills','departments','payments','claims','expenses'],
-  inventory:['inventory','stock_usage']
+  inventory:['inventory','stock_usage','medications','prescriptions']
 };
 const canPage = target => Boolean(currentUser && (rolePages[currentUser.role]?.includes('*') || rolePages[currentUser.role]?.includes(target)));
 const localDate = d => d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
@@ -150,9 +150,17 @@ const columns = {
 const descriptions = {
   patients:'Manage registered patient records.',doctors:'Manage doctors and their availability.',
   appointments:'Schedule and manage patient visits.',bills:'Track patient charges and payments.',
-  rooms:'Track room availability and maintenance.',inventory:'Track supplies and low-stock items.'
+  rooms:'Track room availability and maintenance.',inventory:'Track supplies and low-stock items.',
+  medications:'Manage medication prices and pharmacy stock.',prescriptions:'Create prescriptions and dispense approved medication.'
 };
 function actions(r) {
+  if (page === 'prescriptions') {
+    const canEdit = ['admin','clinician'].includes(currentUser.role) && r.status === 'Active';
+    const canDispense = ['admin','inventory'].includes(currentUser.role) && r.status === 'Active';
+    return '<div class="row-actions">' + (canEdit ? '<button class="icon-button" data-edit="' + r.id + '" aria-label="Edit prescription" title="Edit">' + icon('edit') + '</button>' : '') +
+      (canDispense ? '<button class="secondary" data-dispense="' + r.id + '">Dispense</button>' : '') + '</div>';
+  }
+  if (page === 'medications' && currentUser.role === 'clinician') return '<span class="subtext">View only</span>';
   return '<div class="row-actions">' + (page === 'bills' ? '<a class="icon-button" href="/api/bills/' + r.id + '/invoice.pdf" download title="Download invoice" aria-label="Download invoice">PDF</a>' +
     '<button class="icon-button" data-pay-bill="' + r.id + '" title="Record payment">Pay</button>' : '') +
     '<button class="icon-button" data-edit="' + r.id + '" aria-label="Edit record" title="Edit">' + icon('edit') +
@@ -174,7 +182,8 @@ function listTable() {
   const rows = records[page].filter(r => {
     const searchable = Object.values(r).join(' ') + Object.entries(referenceTypes).filter(([key]) => r[key])
       .map(([key,kind]) => ' ' + recordLabel(kind,lookup(kind,r[key]))).join('');
-    const status = page === 'inventory' ? (r.quantity <= r.reorder_level ? 'Low stock' : 'In stock') : (r.status || r.availability);
+    const status = page === 'inventory' ? (r.quantity <= r.reorder_level ? 'Low stock' : 'In stock') :
+      page === 'medications' ? (r.status !== 'Active' ? 'Inactive' : r.stock_quantity <= r.reorder_level ? 'Low stock' : 'Active') : (r.status || r.availability);
     return searchable.toLowerCase().includes(query.toLowerCase()) && (!filter || status === filter) &&
       (!dateFilter || r.date === dateFilter);
   }).map(rowFor);
@@ -187,9 +196,12 @@ function listTable() {
 function listPage() {
   const filters = page === 'appointments' ? ['Confirmed','Pending','Completed','Cancelled'] :
     page === 'doctors' ? ['On duty','Off duty'] : page === 'bills' ? ['Paid','Unpaid'] :
-    page === 'rooms' ? ['Available','Occupied','Maintenance'] : page === 'inventory' ? ['Low stock','In stock'] : [];
+    page === 'rooms' ? ['Available','Occupied','Maintenance'] : page === 'inventory' ? ['Low stock','In stock'] :
+    page === 'medications' ? ['Active','Inactive','Low stock'] : page === 'prescriptions' ? ['Active','Dispensed','Cancelled'] : [];
+  const canAdd = page === 'medications' ? ['admin','inventory'].includes(currentUser.role) :
+    page === 'prescriptions' ? ['admin','clinician'].includes(currentUser.role) : true;
   return '<div class="page-heading"><div><h1>' + labels[page] + '</h1><p>' + (descriptions[page] || 'Manage ' + labels[page].toLowerCase() + ' records.') + '</p></div>' +
-    '<button class="primary" data-add>' + icon('plus') + ' Add ' + singular[page] + '</button></div>' +
+    (canAdd ? '<button class="primary" data-add>' + icon('plus') + ' Add ' + singular[page] + '</button>' : '') + '</div>' +
     '<section class="panel"><div class="toolbar"><label class="search">' + icon('search') +
     '<input id="search" aria-label="Search records" placeholder="Search ' + labels[page].toLowerCase() + '" value="' + escapeHTML(query) + '"></label>' +
     (filters.length ? '<select id="filter" aria-label="Filter by status"><option value="">All statuses</option>' +
@@ -365,15 +377,18 @@ function openForm(id, defaults={}) {
   const record = id ? lookup(page,id) : defaults;
   if (!record) return;
   let fields = (extraSpecs[page] || fieldSpecs[page]).map(([key,label,type,optional]) => {
-    let value = record[key] ?? (['date','admitted_on','paid_on','used_on'].includes(key) ? today() : '');
+    let value = record[key] ?? (['date','admitted_on','paid_on','used_on','prescribed_on'].includes(key) ? today() :
+      (page === 'prescriptions' && key === 'status' ? 'Active' : ''));
     let control;
     if (Array.isArray(type) || resources.includes(type)) {
-      const options = Array.isArray(type) ? type.map(s => [s,s]) : records[type].map(r => [r.id,recordLabel(type,r)]);
+      const referenceRows = type === 'medications' ? records[type].filter(r => r.status === 'Active' || String(r.id) === String(value)) : records[type];
+      const options = Array.isArray(type) ? type.map(s => [s,s]) : referenceRows.map(r => [r.id,recordLabel(type,r)]);
       control = '<select name="' + key + '"' + (optional ? '' : ' required') + '><option value="">' + (optional ? 'None' : 'Select ' + label.toLowerCase()) + '</option>' +
         options.map(([v,t]) => '<option value="' + escapeHTML(v) + '"' + (String(v) === String(value) ? ' selected' : '') + '>' + escapeHTML(t) + '</option>').join('') + '</select>';
     } else {
-      const limits = key === 'age' ? ' min="0" max="130" step="1"' : key === 'amount' ? ' min="0" max="100000000" step="0.01"' :
-        ['floor','quantity','reorder_level'].includes(key) ? ' min="0" max="' + (key === 'floor' ? 100 : 100000000) + '" step="1"' : '';
+      const limits = key === 'age' ? ' min="0" max="130" step="1"' : ['amount','unit_price'].includes(key) ? ' min="0" max="100000000" step="0.01"' :
+        ['floor','stock_quantity','reorder_level'].includes(key) ? ' min="0" max="100000000" step="1"' :
+        ['quantity','duration_days'].includes(key) ? ' min="1" max="100000000" step="1"' : '';
       control = '<input name="' + key + '" type="' + type + '" value="' + escapeHTML(value) + '"' + (optional ? '' : ' required') + limits + '>';
     }
     return '<label class="field">' + label + control + '</label>';
@@ -412,6 +427,18 @@ function confirmDelete(id) {
   });
   root.querySelector('[data-close]').focus();
 }
+function confirmDispense(id) {
+  const record = records.prescriptions.find(r => r.id === Number(id));
+  if (!record) return;
+  const root = document.getElementById('modal-root');
+  root.innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="dispense-title">' +
+    '<div class="modal-head"><h2 id="dispense-title">Dispense prescription?</h2><button class="icon-button" data-close aria-label="Close">×</button></div>' +
+    '<div class="fields"><p><strong>' + escapeHTML(record.patient_name || nameOf('patients',record.patient_id)) + '</strong></p><p>' +
+    escapeHTML(record.medication_name + ' · ' + record.medication_strength) + ' · ' + escapeHTML(record.quantity) + ' units</p>' +
+    '<p>Dispensing will deduct this quantity from pharmacy stock.</p><div id="dispense-error" class="form-error" role="alert"></div></div>' +
+    '<div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button><button class="primary" id="confirm-dispense" data-confirm-dispense="' + record.id + '">Confirm dispense</button></div></section></div>';
+  root.querySelector('[data-close]').focus();
+}
 document.addEventListener('click',e => {
   const b = e.target.closest('button');
   if (!b) return;
@@ -427,7 +454,7 @@ document.addEventListener('click',e => {
       '<label class="field">Confirm new password<input name="confirm_password" type="password" autocomplete="new-password" required minlength="12" maxlength="256"></label>' +
       '<div id="change-password-error" class="form-error" role="alert"></div></div><div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button>' +
       '<button class="primary">Update password</button></div></form></section></div>';
-    document.querySelector('#change-password-form input')?.focus();
+    document.getElementById('change-password-form')?.querySelector('input')?.focus();
   }
   else if (b.hasAttribute('data-add-user')) {
     document.getElementById('modal-root').innerHTML = '<div class="overlay"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="user-title"><form id="user-form">' +
@@ -464,6 +491,16 @@ document.addEventListener('click',e => {
       '<div id="reset-error" class="form-error" role="alert"></div></div><div class="modal-foot"><button type="button" class="secondary" data-close>Cancel</button>' +
       '<button class="primary">Reset password</button></div></form></section></div>';
     document.getElementById('reset-password-form').dataset.userId = id;
+  }
+  else if (b.dataset.dispense) {
+    confirmDispense(b.dataset.dispense);
+  }
+  else if (b.dataset.confirmDispense) {
+    const button = b;
+    button.disabled = true;
+    api('prescriptions/' + b.dataset.confirmDispense + '/dispense',{method:'POST',body:'{}'})
+      .then(async result => { await refresh(); render(); toast('Dispensed and added $' + result.bill_amount.toFixed(2) + ' to billing.'); })
+      .catch(err => { const error = document.getElementById('dispense-error'); if (error) error.textContent = err.message; button.disabled = false; });
   }
   else if (b.dataset.aiPrompt) { aiDraft = b.dataset.aiPrompt; navigate('assistant'); }
   else if (b.dataset.calDay) { calendarDay = b.dataset.calDay; render(); }

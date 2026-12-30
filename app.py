@@ -204,8 +204,15 @@ class Handler(SimpleHTTPRequestHandler):
             return None
         return actor
 
-    def has_access(self, actor, resource):
-        if auth.can_access(actor['role'], resource):
+    def has_access(self, actor, resource, method=None):
+        role = actor['role']
+        if resource == 'medications':
+            allowed = role == 'admin' or (method == 'GET' and role in ('clinician','inventory')) or (method in ('POST','PUT','DELETE') and role == 'inventory')
+        elif resource == 'prescriptions':
+            allowed = role == 'admin' or (method in ('GET','POST','PUT') and role == 'clinician') or (method == 'GET' and role == 'inventory')
+        else:
+            allowed = auth.can_access(role, resource)
+        if allowed:
             return True
         self.send_json(403, {'error':'Your staff role does not have access to this section.'})
         return False
@@ -416,7 +423,10 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json(200, extended.insights(db))
         if path == '/api/notifications':
             with connect() as db:
-                return self.send_json(200, extended.notifications(db))
+                result = extended.notifications(db)
+                if actor['role'] not in ('admin','inventory'):
+                    result.pop('medication_low_stock',None)
+                return self.send_json(200, result)
         if path == '/api/scheduling/slots':
             from urllib.parse import parse_qs
             query = parse_qs(urlparse(self.path).query)
@@ -464,9 +474,20 @@ class Handler(SimpleHTTPRequestHandler):
         resource, ident = self.route()
         if not resource:
             return self.send_json(404, {'error': 'Record not found.'})
-        if not self.has_access(actor,resource):
+        if not self.has_access(actor,resource,'GET'):
             return
         with connect() as db:
+            if resource == 'prescriptions':
+                query = '''SELECT p.*,pt.name AS patient_name,d.name AS doctor_name,
+                                  m.name AS medication_name,m.strength AS medication_strength
+                           FROM prescriptions p JOIN patients pt ON pt.id=p.patient_id
+                           JOIN doctors d ON d.id=p.doctor_id
+                           JOIN medications m ON m.id=p.medication_id'''
+                if ident is None:
+                    rows = db.execute(query + ' ORDER BY p.id DESC').fetchall()
+                    return self.send_json(200, [dict(row) for row in rows])
+                row = db.execute(query + ' WHERE p.id=?',(ident,)).fetchone()
+                return self.send_json(200, dict(row)) if row else self.send_json(404, {'error':'Record not found.'})
             if ident is None:
                 rows = db.execute(f'SELECT * FROM {resource} ORDER BY id DESC').fetchall()
                 return self.send_json(200, [dict(row) for row in rows])
@@ -536,6 +557,22 @@ class Handler(SimpleHTTPRequestHandler):
         actor = self.auth_required()
         if not actor:
             return
+        parts = path.strip('/').split('/')
+        if len(parts) == 4 and parts[:2] == ['api','prescriptions'] and parts[3] == 'dispense':
+            if not parts[2].isdigit():
+                return self.send_json(404, {'error':'Prescription not found.'})
+            if actor['role'] not in ('admin','inventory'):
+                return self.send_json(403, {'error':'Only pharmacy staff can dispense prescriptions.'})
+            try:
+                with connect() as db:
+                    result = extended.dispense_prescription(db, int(parts[2]))
+                    record_activity(db, actor, 'dispensed prescription', 'prescription', result['id'])
+                    record_activity(db, actor, 'created medication bill', 'bill', result['bill_id'])
+                return self.send_json(200, result)
+            except LookupError as exc:
+                return self.send_json(404, {'error':str(exc)})
+            except ValueError as exc:
+                return self.send_json(400, {'error':str(exc)})
         if path == '/api/assistant/slots' and not auth.can_open(actor['role'],'scheduling'):
             return self.send_json(403, {'error':'Your staff role cannot request schedule suggestions.'})
         if path == '/api/assistant' and not self.has_access(actor,'assistant'):
@@ -547,7 +584,7 @@ class Handler(SimpleHTTPRequestHandler):
         resource, _ = self.route()
         if not resource:
             return self.send_json(404, {'error':'Record not found.'})
-        if not self.has_access(actor,resource):
+        if not self.has_access(actor,resource,'POST'):
             return
         self.save(False, actor)
 
@@ -625,7 +662,7 @@ class Handler(SimpleHTTPRequestHandler):
         resource,_ = self.route()
         if not resource:
             return self.send_json(404, {'error':'Record not found.'})
-        if not self.has_access(actor,resource):
+        if not self.has_access(actor,resource,'PUT'):
             return
         self.save(True, actor)
 
@@ -636,7 +673,7 @@ class Handler(SimpleHTTPRequestHandler):
         resource, ident = self.route()
         if not resource or ident is None:
             return self.send_json(404, {'error': 'Record not found.'})
-        if not self.has_access(actor,resource):
+        if not self.has_access(actor,resource,'DELETE'):
             return
         try:
             with connect() as db:

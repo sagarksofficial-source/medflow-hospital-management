@@ -309,6 +309,92 @@ class MedFlowTests(unittest.TestCase):
             for resource, ident in reversed(created):
                 self.assertEqual(self.request(f'{resource}/{ident}', 'DELETE')[0], 200, resource)
 
+    def test_medication_prescription_and_dispensing(self):
+        medication = {
+            'name':'Test pharmacy item','strength':'10 mg','form':'Tablet','unit_price':1.25,
+            'stock_quantity':2,'reorder_level':1,'status':'Active',
+        }
+        status, created = self.request('medications','POST',medication)
+        self.assertEqual(status,201)
+        medication_id = created['id']
+        self.assertEqual(self.request('medications','POST',{**medication,'stock_quantity':-1})[0],400)
+        self.assertEqual(self.request('medications','POST',{**medication,'form':'Invalid'})[0],400)
+
+        prescription = {
+            'patient_id':2,'doctor_id':1,'medication_id':medication_id,'dose':'1 tablet',
+            'frequency':'As directed','duration_days':5,'quantity':3,
+            'prescribed_on':date.today().isoformat(),'status':'Active','instructions':'Demo test only',
+        }
+        status, result = self.request('prescriptions','POST',prescription)
+        self.assertEqual(status,201)
+        prescription_id = result['id']
+        self.assertEqual(self.request(f'prescriptions/{prescription_id}','PUT',
+                                      {**prescription,'status':'Dispensed'})[0],400)
+
+        self.assertEqual(self.request('users','POST',{
+            'username':'pharmacy1','full_name':'Pharmacy Staff','password':'pharmacy-password-1','role':'inventory',
+        })[0],201)
+        pharmacy = build_opener(HTTPCookieProcessor())
+        login = Request(self.base + '/api/auth/login',data=json.dumps({
+            'username':'pharmacy1','password':'pharmacy-password-1',
+        }).encode(),headers={'Content-Type':'application/json'})
+        pharmacy.open(login).close()
+
+        def pharmacy_request(path, method='GET', data=None):
+            body = json.dumps(data).encode() if data is not None else None
+            req = Request(self.base + '/api/' + path,data=body,method=method,
+                          headers={'Content-Type':'application/json'})
+            try:
+                with pharmacy.open(req) as response:
+                    return response.status,json.load(response)
+            except HTTPError as exc:
+                return exc.code,json.load(exc)
+
+        self.assertEqual(pharmacy_request('medications')[0],200)
+        self.assertEqual(pharmacy_request('prescriptions')[0],200)
+        self.assertEqual(pharmacy_request(f'prescriptions/{prescription_id}','PUT',prescription)[0],403)
+        self.assertEqual(pharmacy_request(f'prescriptions/{prescription_id}/dispense','POST',{})[0],400)
+        self.assertEqual(self.request(f'prescriptions/{prescription_id}')[1]['status'],'Active')
+
+        stocked = {**medication,'stock_quantity':2}
+        status, stocked_result = self.request('medications','POST',{**stocked,'name':'Dispense test item'})
+        self.assertEqual(status,201)
+        status, ready = self.request('prescriptions','POST',{**prescription,'medication_id':stocked_result['id'],'quantity':2})
+        self.assertEqual(status,201)
+        status, dispensed = pharmacy_request(f"prescriptions/{ready['id']}/dispense",'POST',{})
+        self.assertEqual(status,200)
+        self.assertEqual(dispensed['status'],'Dispensed')
+        self.assertEqual(dispensed['bill_amount'],2.5)
+        self.assertEqual(self.request(f"bills/{dispensed['bill_id']}")[1]['status'],'Unpaid')
+        self.assertEqual(pharmacy_request(f"prescriptions/{ready['id']}/dispense",'POST',{})[0],400)
+        self.assertEqual(self.request(f"medications/{stocked_result['id']}")[1]['stock_quantity'],0)
+        self.assertEqual(self.request(f"prescriptions/{ready['id']}")[1]['status'],'Dispensed')
+
+        self.assertEqual(self.request('users','POST',{
+            'username':'clinician1','full_name':'Clinician Staff','password':'clinician-password-1','role':'clinician',
+        })[0],201)
+        clinician = build_opener(HTTPCookieProcessor())
+        login = Request(self.base + '/api/auth/login',data=json.dumps({
+            'username':'clinician1','password':'clinician-password-1',
+        }).encode(),headers={'Content-Type':'application/json'})
+        clinician.open(login).close()
+        clinician_read = Request(self.base + '/api/medications',headers={'Content-Type':'application/json'})
+        self.assertEqual(clinician.open(clinician_read).status,200)
+        clinician_write = Request(self.base + '/api/medications',data=json.dumps(medication).encode(),method='POST',
+                                  headers={'Content-Type':'application/json'})
+        with self.assertRaises(HTTPError) as denied_catalog_write:
+            clinician.open(clinician_write)
+        self.assertEqual(denied_catalog_write.exception.code,403)
+        prescription_data = {**prescription,'medication_id':medication_id,'quantity':1}
+        clinician_prescription = Request(self.base + '/api/prescriptions',data=json.dumps(prescription_data).encode(),
+                                         headers={'Content-Type':'application/json'})
+        self.assertEqual(clinician.open(clinician_prescription).status,201)
+        clinician_dispense = Request(self.base + f'/api/prescriptions/{prescription_id}/dispense',data=b'{}',method='POST',
+                                     headers={'Content-Type':'application/json'})
+        with self.assertRaises(HTTPError) as denied_dispense:
+            clinician.open(clinician_dispense)
+        self.assertEqual(denied_dispense.exception.code,403)
+
     def test_exports_forecasts_and_suggestions(self):
         for path in ('analytics','insights','notifications'):
             self.assertEqual(self.request(path)[0], 200)

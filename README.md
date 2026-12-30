@@ -46,11 +46,14 @@ The assistant sends the question and operational summaries to OpenAI. Slot sugge
 - Insurance claim tracking and expenses
 - Monthly revenue and department charts, CSV and Excel downloads
 - Stock usage, low-stock alerts, and inventory forecasts
+- Medication catalog, prescriptions, and role-restricted dispensing that deducts pharmacy stock
 - Appointment demand estimates, notification center, and dark mode
 - Staff sign-in and role-based access for administrators, receptionists, clinicians, billing staff, and inventory staff
 - Administrator activity log for sign-ins and record changes
 
 Administrators can create staff accounts, edit names and roles, reset other staff passwords, and activate or deactivate accounts in **Staff accounts**. Every staff member can change their own password from the **Password** button in the top bar. The **Activity log** shows the latest 500 successful sign-ins and changes without copying patient or billing details. Each role sees its assigned screens. Assign a department to each doctor to include their visits in department analytics. Record stock usage to reduce on-hand quantity. Record payments against bills to update balances. A booked ambulance requires an identifier.
+
+Clinicians can write and update prescriptions. Inventory staff can review prescriptions and dispense active ones. Dispensing checks medication availability, deducts the prescribed quantity, and creates a patient bill using the catalog price in the same database transaction. Dispensed prescriptions are locked to preserve the record. This demo does not calculate doses or provide clinical advice.
 
 Passwords are stored as salted scrypt hashes. Sign-in sessions expire after 12 hours and use an HttpOnly, SameSite cookie. For HTTPS hosting, set MEDFLOW_COOKIE_SECURE=true. This demo does not include MFA or password recovery.
 

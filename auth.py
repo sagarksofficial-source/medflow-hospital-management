@@ -9,16 +9,16 @@ ROLES = ('admin', 'receptionist', 'clinician', 'billing', 'inventory')
 ROLE_PAGES = {
     'admin': ('*',),
     'receptionist': ('patients','doctors','appointments','rooms','beds','stays','queue','transport','calendar','scheduling','notifications'),
-    'clinician': ('patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue','calendar','scheduling'),
+    'clinician': ('patients','doctors','appointments','departments','doctor_schedules','rooms','beds','stays','queue','calendar','scheduling','medications','prescriptions'),
     'billing': ('patients','appointments','bills','payments','claims','expenses','departments','reports'),
-    'inventory': ('inventory','stock_usage','notifications','forecasts'),
+    'inventory': ('inventory','stock_usage','notifications','forecasts','medications','prescriptions'),
 }
 ROLE_DATA = {
     'admin': '*',
     'receptionist': {'patients','doctors','appointments','rooms','beds','stays','queue','transport','doctor_schedules','departments'},
-    'clinician': {'patients','appointments','doctors','rooms','beds','stays','queue','departments','doctor_schedules'},
+    'clinician': {'patients','appointments','doctors','rooms','beds','stays','queue','departments','doctor_schedules','medications','prescriptions'},
     'billing': {'patients','appointments','bills','payments','claims','expenses','departments'},
-    'inventory': {'inventory','stock_usage'},
+    'inventory': {'inventory','stock_usage','medications','prescriptions'},
 }
 SESSION_SECONDS = 12 * 60 * 60
 

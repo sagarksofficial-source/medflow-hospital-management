@@ -12,20 +12,22 @@ const extraSpecs = {
   payments:[['bill_id','Bill','bills'],['amount','Amount (USD)','number'],['paid_on','Payment date','date']],
   claims:[['bill_id','Bill','bills'],['provider','Insurance provider','text'],['reference','Claim reference','text'],['status','Status',['Draft','Submitted','Approved','Rejected']]],
   expenses:[['description','Description','text'],['category','Category','text'],['amount','Amount (USD)','number'],['date','Date','date']],
-  stock_usage:[['item_id','Inventory item','inventory'],['quantity','Quantity used','number'],['used_on','Usage date','date']]
+  stock_usage:[['item_id','Inventory item','inventory'],['quantity','Quantity used','number'],['used_on','Usage date','date']],
+  medications:[['name','Medication','text'],['strength','Strength','text'],['form','Form',['Tablet','Capsule','Liquid','Injection','Topical','Sachet','Other']],['unit_price','Unit price (USD)','number'],['stock_quantity','On-hand quantity','number'],['reorder_level','Reorder level','number'],['status','Catalog status',['Active','Inactive']]],
+  prescriptions:[['patient_id','Patient','patients'],['doctor_id','Prescribing doctor','doctors'],['medication_id','Medication','medications'],['dose','Dose','text'],['frequency','Frequency','text'],['duration_days','Duration (days)','number'],['quantity','Quantity','number'],['prescribed_on','Prescription date','date'],['status','Prescription status',['Active','Cancelled']],['instructions','Instructions','text',true]]
 };
 const extraLabels = {
   departments:'Departments',staff:'Staff',shifts:'Duty roster',attendance:'Attendance',doctor_schedules:'Doctor schedules',
   beds:'Beds',stays:'Admissions & discharge',queue:'Waiting queue',transport:'Ambulance bookings',payments:'Payments',
-  claims:'Insurance claims',expenses:'Expenses',stock_usage:'Stock usage'
+  claims:'Insurance claims',expenses:'Expenses',stock_usage:'Stock usage',medications:'Medication catalog',prescriptions:'Prescriptions'
 };
 const extraSingular = {
   departments:'department',staff:'staff member',shifts:'shift',attendance:'attendance record',doctor_schedules:'schedule',
-  beds:'bed',stays:'stay',queue:'queue ticket',transport:'booking',payments:'payment',claims:'claim',expenses:'expense',stock_usage:'usage record'
+  beds:'bed',stays:'stay',queue:'queue ticket',transport:'booking',payments:'payment',claims:'claim',expenses:'expense',stock_usage:'usage record',medications:'medication',prescriptions:'prescription'
 };
 const referenceTypes = {
   department_id:'departments',staff_id:'staff',doctor_id:'doctors',room_id:'rooms',bed_id:'beds',
-  patient_id:'patients',appointment_id:'appointments',bill_id:'bills',item_id:'inventory'
+  patient_id:'patients',appointment_id:'appointments',bill_id:'bills',item_id:'inventory',medication_id:'medications'
 };
 function recordLabel(kind,r) {
   if (!r) return 'Unknown';
@@ -33,14 +35,19 @@ function recordLabel(kind,r) {
   if (kind === 'bills') return 'Bill #' + r.id + ' · ' + r.description;
   if (kind === 'rooms') return 'Room ' + r.number;
   if (kind === 'beds') return r.label;
+  if (kind === 'medications') return r.name + ' · ' + r.strength;
   return r.name || ('#' + r.id);
 }
 function extraCell(key,r) {
   const value = r[key];
   if (value === null || value === undefined || value === '') return '—';
+  if (page === 'prescriptions' && key === 'patient_id') return escapeHTML(r.patient_name + ' (#' + value + ')');
+  if (page === 'prescriptions' && key === 'doctor_id') return escapeHTML(r.doctor_name);
+  if (page === 'prescriptions' && key === 'medication_id') return escapeHTML(r.medication_name + ' · ' + r.medication_strength);
+  if (page === 'medications' && key === 'stock_quantity') return value + (r.status === 'Active' && value <= r.reorder_level ? ' ' + badge('Low stock') : '');
   if (referenceTypes[key]) return escapeHTML(recordLabel(referenceTypes[key],lookup(referenceTypes[key],value)));
-  if (key === 'amount') return money(value);
-  if (['date','admitted_on','discharged_on','paid_on','used_on'].includes(key)) return prettyDate(value);
+  if (['amount','unit_price'].includes(key)) return money(value);
+  if (['date','admitted_on','discharged_on','paid_on','used_on','prescribed_on'].includes(key)) return prettyDate(value);
   if (['time','start_time','end_time','check_in','check_out'].includes(key)) return prettyTime(value);
   if (['status','condition'].includes(key)) return badge(value);
   return escapeHTML(value);
@@ -86,7 +93,10 @@ function notificationsPage() {
     '</div></section><section class="panel operations-panel"><div class="panel-head"><h2>Low stock</h2></div><div class="chart-body">' +
     (extraData.low_stock.length ? extraData.low_stock.map(r => '<p>' + escapeHTML(r.name) + ' · ' + r.quantity + ' ' +
       escapeHTML(r.unit) + '</p>').join('') : '<p class="subtext">No low-stock items.</p>') +
-    '<button class="link-button" data-page="inventory">Manage inventory ' + icon('arrow') + '</button></div></section>';
+    '<button class="link-button" data-page="inventory">Manage inventory ' + icon('arrow') + '</button></div></section>' +
+    (canPage('medications') ? '<section class="panel operations-panel"><div class="panel-head"><h2>Medication stock alerts</h2></div><div class="chart-body">' +
+      ((extraData.medication_low_stock || []).length ? extraData.medication_low_stock.map(m => '<p>' + escapeHTML(m.name) + ' · ' + escapeHTML(m.strength) + ' · ' + m.stock_quantity + ' left (reorder at ' + m.reorder_level + ')</p>').join('') : '<p class="subtext">No low medication stock.</p>') +
+      '<button class="link-button" data-page="medications">Manage medication catalog ' + icon('arrow') + '</button></div></section>' : '');
 }
 function loadingExtra(title,description) {
   return '<div class="page-heading"><div><h1>' + title + '</h1><p>' + description + '</p></div></div><div class="panel empty">' +
